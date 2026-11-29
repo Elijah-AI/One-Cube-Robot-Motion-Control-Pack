@@ -1,0 +1,106 @@
+{
+  "planner": "plan_elbow_led.py",
+  "trajectory_sha256": "ab31d4ea883c3c06828dd822bcef6916e124164f5730d2eef0206f1cf499d114",
+  "urdf_sha256": "c995b075bce18be5b6ce31098442112c66424edb92323723091822d1e54e1aaa",
+  "runtime": {
+    "python": "3.10.20",
+    "numpy": "1.26.4",
+    "scipy": "1.15.2",
+    "mujoco": "3.9.0",
+    "pinocchio": "4.0.0",
+    "coal": "3.0.3"
+  },
+  "scope": "Offline results for one calibrated model and nominal roll geometry. No loaded dynamics or physical trial.",
+  "input": {
+    "initial_x_m": 0.72,
+    "end_position_m": [
+      1.1,
+      0.0,
+      0.84
+    ],
+    "vertical_lift_m": 0.3,
+    "width_m": 0.17,
+    "insertion_m": 0.065,
+    "roll_outer_diameter_m": 0.3,
+    "roll_inner_diameter_m": 0.077,
+    "tcp_separation_m": 0.03
+  },
+  "dense_kinematics": {
+    "samples": 10001,
+    "knots": 401,
+    "kinematic_errors": {
+      "midpoint_mm": 0.32158765984300597,
+      "pair_vector_mm": 0.00519914903566864,
+      "absolute_orientation_deg": 0.012499496621512542
+    },
+    "min_spacing_mm": 29.99811859713213,
+    "max_spacing_mm": 30.00502590187474,
+    "max_dz_mm": 0.000979151060953587,
+    "min_margin_URDF_deg": 5.046017137476517
+  },
+  "flip_14_to_39_s": {
+    "joint_angular_displacement_along_minus_base_y_deg": {
+      "L": {
+        "leg": 3.091264877470356e-09,
+        "waist": 2.817303032143955e-07,
+        "shoulder_J1_J3": -7.3627654408030665,
+        "elbow_J4": 63.33439478790635,
+        "forearm_J5": 24.357264198188503,
+        "wrist_J6_J7": 9.670480105354939,
+        "sum_deg": 89.99937393546828
+      },
+      "R": {
+        "leg": 3.091264877470356e-09,
+        "waist": 2.817303032143955e-07,
+        "shoulder_J1_J3": -6.876224385325347,
+        "elbow_J4": 57.713283214519066,
+        "forearm_J5": 26.769360211358904,
+        "wrist_J6_J7": 12.392812059979398,
+        "sum_deg": 89.9992313853536
+      }
+    },
+    "three_leg_cumulative_travel_deg": 3.1031393348257552e-06,
+    "geometric_elbow_angle_at_39s_deg": {
+      "L": 89.81247988239987,
+      "R": 87.10495545694668
+    },
+    "forearm_elevation_at_39s_deg": {
+      "L": -0.00014740506022791305,
+      "R": -0.2557008667046353
+    }
+  },
+  "all_40s": {
+    "leg_peak_deg_s": {
+      "leg_joint1": 2.003392530487296,
+      "leg_joint2": 2.625347068878107,
+      "leg_joint3": 0.6848657610854681
+    },
+    "velocity_limit_peak_fraction": 0.07557917496500971,
+    "velocity_limiting_joint": "Joint5_R"
+  },
+  "offline_native_checks": {
+    "samples": 10001,
+    "sample_stride": 1,
+    "collision_check_mode": 1,
+    "invalid_geometry_or_urdf_bounds": 0,
+    "invalid_sdk_or_wrist": 0,
+    "outside_robot_static_support": 0,
+    "minimum_unloaded_robot_com_margin_m": 0.008642707180975956,
+    "fixed_head_rad": {
+      "head_yaw_joint": -1.8984910639119335e-05,
+      "head_pitch_joint": -0.5460487604141235
+    }
+  },
+  "payload_geometry": {
+    "passed": false,
+    "left_fixed_holder_cad_point": {
+      "intersecting_samples": 9219,
+      "minimum_margin_post_attach_mm": 4.985095628461181,
+      "max_margin_mm": 5.001070041169342,
+      "first_penetration_t_s": 3.128
+    },
+    "left_arm_minimum_mm": 28.998878970826436,
+    "right_arm_minimum_mm": 45.99868276892654
+  },
+  "loaded_joint_torque_validated": false
+}

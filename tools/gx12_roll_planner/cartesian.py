@@ -50,6 +50,7 @@ class CartesianPlanner:
         self.base = self.model.body('base_link').id
         self.clearance = Clearance(self.model, self.vi, urdf, package)
         self.clearance.margin = 0.014
+        self.locked_legs = None
         self.urdf_sha256 = hashlib.sha256(urdf.read_bytes()).hexdigest()
 
     def forward(self, q):
@@ -107,10 +108,22 @@ class CartesianPlanner:
             rows.append(2 * jac[0, self.vi] if cx > 0 else np.zeros(len(q)))
             cache.update(q=q.copy(), f=np.concatenate(residual), j=np.vstack(rows))
             return (cache['f'], cache['j'])
-        opt = least_squares(lambda q: evaluate(q)[0], np.clip(seed, self.lo + 1e-08, self.hi - 1e-08),
-            jac=lambda q: evaluate(q)[1], bounds=(self.lo, self.hi), max_nfev=150, ftol=1e-10, gtol=1e-09,
-            xtol=1e-10)
-        return opt.x
+        return self.bounded_step(evaluate, seed, 150)
+
+    def bounded_step(self, evaluate, seed, max_nfev):
+        # Use exactly the original Cartesian fit in the unconstrained case.
+        if self.locked_legs is None:
+            opt = least_squares(lambda q: evaluate(q)[0], np.clip(seed, self.lo+1e-8, self.hi-1e-8),
+                                jac=lambda q:evaluate(q)[1], bounds=(self.lo,self.hi), max_nfev=max_nfev,
+                                ftol=1e-10, gtol=1e-9, xtol=1e-10)
+            return opt.x
+        # Eliminate the fixed support joints from both the state and task Jacobian.
+        def expand(upper):
+            return np.r_[self.locked_legs, upper]
+        opt = least_squares(lambda upper: evaluate(expand(upper))[0], np.clip(seed[3:], self.lo[3:]+1e-8, self.hi[3:]-1e-8),
+                            jac=lambda upper: evaluate(expand(upper))[1][:, 3:],
+                            bounds=(self.lo[3:], self.hi[3:]), max_nfev=max_nfev, ftol=1e-10, gtol=1e-9, xtol=1e-10)
+        return expand(opt.x)
 
     def generate(self, x, endpoint, output_dir):
         (support_z, lift_m, width, insertion) = (FLOOR_Z, 0.3, 0.17, 0.065)
@@ -137,6 +150,10 @@ class CartesianPlanner:
                 err = np.linalg.norm(self.forward(seed).mean(axis=0) - p) * 1000
                 print('knot', t, 'error mm', err, flush=True)
         # Validate Cartesian errors again after timed spline interpolation.
+        self.export_knots(times, np.array(qs), x, endpoint, output_dir)
+
+    def export_knots(self, times, qs, x, endpoint, output_dir):
+        support_z, lift_m, width, insertion = FLOOR_Z, .30, .17, .065
         all_t = np.arange(10001) * 0.004
         dense_q = CubicSpline(times, np.array(qs), bc_type='clamped')(all_t)
         out = np.column_stack((all_t, dense_q))
