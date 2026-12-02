@@ -1,430 +1,420 @@
 #include "ds485_driver/gripper_controller.h"
-#include "ds485_driver/marvin_rs485_port.h"
+#include <algorithm>
 #include <cmath>
-#include <stdexcept>
-
-namespace ds485_driver {
-using Clock = std::chrono::steady_clock;
-
-GripperController::GripperController(const std::array<Config, 2> &configs, PortFactory factory,
-                                     ResultCallback result, StateCallback state, int poll_ms,
-                                     double hz, std::function<bool()> shutdown_requested,
-                                     FaultLogger fault_logger)
-    : configs_(configs), result_callback_(std::move(result)), state_callback_(std::move(state)),
-      poll_ms_(poll_ms), state_hz_(hz), shutdown_requested_(std::move(shutdown_requested)) {
-  if (poll_ms < 1 || poll_ms > 1000 || !std::isfinite(hz) || hz < 0 || hz > 100 ||
-      (hz > 0 && hz < 0.1))
-    throw std::invalid_argument("DS485 poll_ms must be 1..1000 and state_hz 0..100");
-  use_shared_sdk_ = !factory;
-  if (!factory)
-    factory = [](unsigned side, uint8_t channel) {
-      return std::make_unique<MarvinRs485Port>(side == 0 ? 'A' : 'B', channel);
-    };
-  for (unsigned i = 0; i < 2; ++i) {
-    const auto &c = configs_[i];
-    auto &s = sides_[i];
-    if (!c.enabled)
-      continue;
-    if (c.id > 250 || c.channel < 1 || c.channel > 3)
-      throw std::invalid_argument("invalid DS485 servo ID or channel");
-    s.port = factory(i, c.channel);
-    if (!s.port)
-      throw std::invalid_argument("null DS485 port");
-    s.servo = std::make_unique<Ds485Servo>(s.port.get(), c.id);
-    s.servo->SetTiming(c.gap_ms, c.reply_timeout_ms);
-    if (!s.servo->SetProtectionConfig(c.protection))
-      throw std::invalid_argument(std::string(i == 0 ? "left: " : "right: ") + s.servo->LastError());
-    if (fault_logger)
-      s.servo->SetFaultLogger([fault_logger, i](const std::string &message) {
-        fault_logger(i, message);
-      });
-    s.gripper = std::make_unique<Ds485Gripper>(s.servo.get());
-    s.gripper->SetConfig(c.gripper);
-    s.state.calibrated = c.gripper.open_angle != c.gripper.close_angle;
-  }
+namespace ds485
+{
+namespace
+{
+bool finite_range(double v, double lo, double hi)
+{
+    return std::isfinite(v) && v >= lo && v <= hi;
 }
-GripperController::~GripperController() {
-  shutdown();
-}
-void GripperController::start() {
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (started_)
-      throw std::logic_error("DS485 executor already started");
-    started_ = running_ = true;
-  }
-  try {
-    if (use_shared_sdk_) {
-      MarvinLink::Attach();
-      attached_ = true;
-    }
-    for (unsigned i = 0; i < 2; ++i)
-      if (configs_[i].enabled)
-        sides_[i].worker = std::thread(&GripperController::worker, this, i);
-  } catch (...) {
-    shutdown();
-    throw;
-  }
-}
-bool GripperController::submit(const std::vector<Command> &commands, std::vector<Handle> &handles,
-                               std::string &error) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  handles.clear();
-  if (!running_ || (shutdown_requested_ && shutdown_requested_())) {
-    error = "DS485 executor is shutting down";
-    return false;
-  }
-  if (commands.empty() || commands.size() > 2) {
-    error = "invalid command batch";
-    return false;
-  }
-  unsigned mask = 0;
-  for (const auto &c : commands) {
-    if (c.side > 1 || (mask & (1U << c.side)) || c.timeout_ms <= 0 || c.timeout_ms > UINT32_MAX) {
-      error = "invalid DS485 side, duplicate side or timeout";
-      return false;
-    }
-    mask |= 1U << c.side;
-    const auto &s = sides_[c.side];
-    if (!configs_[c.side].enabled || !s.state.calibrated) {
-      error = "gripper disabled or uncalibrated";
-      return false;
-    }
-    if (s.hold_failed || s.hold) {
-      error = "gripper stop pending or unconfirmed";
-      return false;
-    }
-    if (s.queue.size() >= 32) {
-      error = "gripper command queue full";
-      return false;
-    }
-    const auto conflicts = [&](const Handle &t) { return t && (c.action || t->command.action); };
-    if (conflicts(s.current)) {
-      error = "gripper is owned by another command interface";
-      return false;
-    }
-    for (const auto &t : s.queue)
-      if (conflicts(t)) {
-        error = "gripper is owned by another command interface";
-        return false;
-      }
-  }
-  for (const auto &c : commands) {
-    auto &s = sides_[c.side];
-    if (s.current && !s.current->cancel)
-      s.current->cancel = Preempted;
-    for (auto &t : s.queue)
-      if (!t->cancel)
-        t->cancel = Preempted;
-    auto t = std::make_shared<Ticket>(c);
-    t->deadline = Clock::now() + std::chrono::milliseconds(c.timeout_ms);
-    s.queue.push_back(t);
-    handles.push_back(t);
-  }
-  error.clear();
-  cv_.notify_all();
-  return true;
-}
-void GripperController::cancel(const std::vector<Handle> &handles) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  for (const auto &t : handles)
-    if (t && !t->outcome.done)
-      t->cancel = Canceled;
-  cv_.notify_all();
-}
-void GripperController::stop(unsigned side) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (!running_ || side > 2)
-    return;
-  for (unsigned i = 0; i < 2; ++i)
-    if ((side == 2 || side == i) && configs_[i].enabled) {
-      auto &s = sides_[i];
-      // Active execution performs its own hold; an idle bus needs an explicit hold.
-      s.hold = !s.current;
-      if (s.current)
-        s.current->cancel = Canceled;
-      for (auto &t : s.queue)
-        t->cancel = Canceled;
-    }
-  cv_.notify_all();
-}
-void GripperController::requestShutdown() {
-  std::lock_guard<std::mutex> lock(mutex_);
-  running_ = false;
-  for (auto &s : sides_) {
-    if (s.current)
-      s.current->cancel = Canceled;
-    for (auto &t : s.queue)
-      t->cancel = Canceled;
-  }
-  cv_.notify_all();
-}
-void GripperController::shutdown() {
-  requestShutdown();
-  for (auto &s : sides_)
-    if (s.worker.joinable())
-      s.worker.join();
-  if (attached_) {
-    MarvinLink::Release();
-    attached_ = false;
-  }
-}
-bool GripperController::busy(unsigned i) const {
-  std::lock_guard<std::mutex> lock(mutex_);
-  const auto &s = sides_.at(i);
-  return bool(s.current) || !s.queue.empty() || s.hold || s.hold_failed;
-}
-GripperController::Outcome GripperController::outcome(const Handle &t) const {
-  std::lock_guard<std::mutex> lock(mutex_);
-  return t->outcome;
-}
-GripperController::State GripperController::state(unsigned i) const {
-  std::lock_guard<std::mutex> lock(mutex_);
-  return sides_.at(i).state;
-}
-bool GripperController::interrupted(const Handle &t, uint8_t &code, std::string &message) const {
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (t->cancel || !running_ || (shutdown_requested_ && shutdown_requested_())) {
-    code = t->cancel ? t->cancel : static_cast<uint8_t>(Canceled);
-    message =
-        code == Preempted ? "replaced by newer topic command" : "stop/cancel/shutdown requested";
-    return true;
-  }
-  if (Clock::now() >= t->deadline) {
-    code = Timeout;
-    message = "gripper command timed out";
-    return true;
-  }
-  return false;
-}
-bool GripperController::hold(unsigned i, std::string &message) {
-  auto &s = sides_[i];
-  // Do not re-enable a protected servo while handling cancel/stop/shutdown.
-  uint8_t state_bytes[DS485_FRAME_MAX]{};
-  if (!s.servo->ReadReg(DS485_REG_STATE, state_bytes, 2)) {
-    message += "; hold UNCONFIRMED (cannot read protection state): " + s.servo->LastError();
-  } else if (state_bytes[0] & DS485_STATE_FAULT_MASK) {
-    message += "; hold refused: servo protection active, inspection required";
-  } else if (s.gripper->Stop()) {
-    message += "; hold acknowledged";
-    return true;
-  } else
-    message += "; hold FAILED: " + s.gripper->LastError();
-  std::lock_guard<std::mutex> lock(mutex_);
-  s.hold_failed = true;
-  return false;
-}
-void GripperController::finish(unsigned i, const Handle &t, uint8_t code,
-                               const std::string &message) {
-  Outcome out;
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (t->outcome.done)
-      return;
-    t->outcome.done = true;
-    t->outcome.result = code;
-    t->outcome.message = message;
-    t->outcome.state = sides_[i].state;
-    out = t->outcome;
-    if (sides_[i].current == t)
-      sides_[i].current.reset();
-  }
-  cv_.notify_all();
-  if (result_callback_ && !t->command.action)
-    result_callback_(t->command, out);
-}
-void GripperController::updateState(unsigned i, bool online, const ServoStatus &status,
-                                    const std::string &error) {
-  State out;
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    auto &s = sides_[i];
-    s.state.online = online;
-    s.state.error = error;
-    s.state.busy = bool(s.current) || !s.queue.empty() || s.hold || s.hold_failed;
-    if (online) {
-      s.state.servo = status;
-      s.state.position = s.gripper->AngleToPosition(status.angle);
-    }
-    s.state.max_speed = s.gripper->MaxSpeed();
-    out = s.state;
-  }
-  if (state_callback_)
-    state_callback_(i, out);
-}
-void GripperController::execute(unsigned i, const Handle &t) {
-  auto &s = sides_[i];
-  uint8_t code = 0;
-  std::string message;
-  if (interrupted(t, code, message)) {
-    finish(i, t, code, message);
-    return;
-  }
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (s.hold_failed) {
-      code = Failed;
-      message = "previous hold failed; inspection required";
-    }
-  }
-  if (code) {
-    finish(i, t, code, message);
-    return;
-  }
-  if (!s.gripper->IsReady() && !s.gripper->Init()) {
-    finish(i, t, Failed, "gripper initialization failed: " + s.gripper->LastError());
-    return;
-  }
-  if (s.servo->SpeedLimit() == 0) {
-    finish(i, t, Failed, "servo speed limit 0x5D is unavailable or zero; motion refused");
-    return;
-  }
-  if (interrupted(t, code, message)) {
-    finish(i, t, code, message);
-    return;
-  }
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    t->outcome.started = true;
-  }
-  bool sent = false;
-  const auto &c = t->command;
-  if (!s.gripper->StartMove(c.position, c.torque, c.speed, &sent)) {
-    message = "command failed: " + s.gripper->LastError();
-    if (sent) {
-      uint8_t state[DS485_FRAME_MAX]{};
-      if (s.servo->ReadReg(DS485_REG_STATE, state, 2) && (state[0] & DS485_STATE_PROTECTION_MASK)) {
-        ServoStatus status{};
-        const bool online = s.servo->ReadStatus(&status);
-        updateState(i, online, status, online ? "" : s.servo->LastError());
-        finish(i, t, Fault, message);
-        return;
-      }
-      hold(i, message);
-    }
-    finish(i, t, Failed, message);
-    return;
-  }
-  while (true) {
-    if (interrupted(t, code, message)) {
-      if (!hold(i, message))
-        code = Failed;
-      finish(i, t, code, message);
-      return;
-    }
-    ServoStatus status{};
-    bool have = false;
-    const int result = s.gripper->Update(&status, &have);
-    updateState(i, have, status, have ? "" : s.gripper->LastError());
-    if (result == GRIPPER_FAULT) {
-      finish(i, t, Fault, s.gripper->LastError());
-      return;
-    }
-    // A stop arriving during a read must be honored before reporting success.
-    if (interrupted(t, code, message)) {
-      if (!hold(i, message))
-        code = Failed;
-      finish(i, t, code, message);
-      return;
-    }
-    if (result == GRIPPER_ARRIVED || result == GRIPPER_BLOCKED) {
-      finish(i, t, result == GRIPPER_ARRIVED ? Arrived : Blocked,
-             result == GRIPPER_ARRIVED ? "target reached" : "blocked; holding object");
-      return;
-    }
-    if (result == GRIPPER_ERROR) {
-      message = s.gripper->LastError();
-      hold(i, message);
-      finish(i, t, Failed, message);
-      return;
-    }
-    std::unique_lock<std::mutex> lock(mutex_);
-    cv_.wait_for(lock, std::chrono::milliseconds(poll_ms_), [&] { return t->cancel || !running_; });
-  }
-}
-void GripperController::worker(unsigned i) {
-  auto &s = sides_[i];
-  auto next_state = Clock::now();
-  bool initial_read = true;
-  bool check_on_connect = true;
-  try {
-    while (true) {
-      if (shutdown_requested_ && shutdown_requested_())
-        requestShutdown();
-      Handle t;
-      bool do_hold = false, read_state = false;
-      {
-        std::unique_lock<std::mutex> lock(mutex_);
-        if (s.hold)
-          do_hold = true;
-        else if (!s.queue.empty()) {
-          t = s.queue.front();
-          s.queue.pop_front();
-          s.current = t;
-        } else if (!running_)
-          break;
-        else if (initial_read || (state_hz_ > 0 && Clock::now() >= next_state))
-          read_state = true;
-        else {
-          cv_.wait_for(lock, std::chrono::milliseconds(poll_ms_));
-          continue;
-        }
-      }
-      if (do_hold) {
-        std::string error = "explicit stop";
-        const bool ok = hold(i, error);
-        {
-          std::lock_guard<std::mutex> lock(mutex_);
-          s.hold = false;
-        }
-        ServoStatus status{};
-        const bool read = s.servo->ReadStatus(&status);
-        updateState(i, read, status, ok ? "" : error);
-      } else if (t)
-        execute(i, t);
-      else if (read_state) {
-        ServoStatus status{};
-        const bool ok = s.servo->ReadStatus(&status);
-        initial_read = false;
-        std::string error;
-        if (!ok) {
-          check_on_connect = true;
-          error = s.servo->LastError();
-        } else if (check_on_connect) {
-          check_on_connect = false;
-          if (!s.servo->Probe() || !s.servo->EnsureProtection())
-            error = "protection configuration: " + s.servo->LastError();
-        }
-        updateState(i, ok, status, error);
-        if (state_hz_ > 0)
-          next_state = Clock::now() +
-                       std::chrono::milliseconds(ok ? static_cast<int>(1000.0 / state_hz_) : 2000);
-      }
-    }
-  } catch (const std::exception &e) {
-    std::string message = std::string("DS485 worker exception: ") + e.what();
-    Handle active;
+} // namespace
+std::string SafetyProfile::Validate() const
+{
+    if (!limits_verified || !interpolation_verified)
     {
-      std::lock_guard<std::mutex> lock(mutex_);
-      active = s.current;
-      s.hold_failed = true;
-      s.hold = false;
+        return "CALIBRATION_REQUIRED limits_verified/interpolation_verified";
     }
-    if (active) {
-      hold(i, message);
-      finish(i, active, Failed, message);
+    if (enable_auto_preload)
+    {
+        return "AUTO_PRELOAD_UNSUPPORTED";
     }
-    while (true) {
-      Handle t;
-      {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (s.queue.empty())
-          break;
-        t = s.queue.front();
-        s.queue.pop_front();
-      }
-      finish(i, t, Failed, message);
+    if (control_mode != 1 || control_frequency_hz < 20 || control_frequency_hz > 100 ||
+        feedback_frequency_hz != control_frequency_hz || health_frequency_hz < 1 ||
+        health_frequency_hz > feedback_frequency_hz)
+    {
+        return "INVALID_MODE_OR_FREQUENCY";
     }
-  }
+    if (fault_stop_policy != "lock" && fault_stop_policy != "brake")
+    {
+        return "INVALID_STOP_POLICY";
+    }
+    if (!finite_range(open_position_deg, -3276.8, 3276.7) ||
+        !finite_range(close_limit_deg, -3276.8, 3276.7) ||
+        std::abs(open_position_deg - close_limit_deg) < 0.1 ||
+        (close_direction != 0 && close_direction != (close_limit_deg > open_position_deg ? 1 : -1)))
+    {
+        return "INVALID_MECHANICAL_LIMIT";
+    }
+    if (!finite_range(tolerance_deg, 0.1, std::abs(open_position_deg - close_limit_deg) / 2) ||
+        !finite_range(close_velocity_deg_s, 0.1, 65535) ||
+        !finite_range(close_acceleration_deg_s2, 0.1, 1e7) ||
+        !finite_range(max_following_error_deg, 0.1, std::abs(open_position_deg - close_limit_deg)))
+    {
+        return "MISSING_TRAJECTORY_LIMITS";
+    }
+    if (pwm_free < 0 || pwm_contact_threshold <= 0 || pwm_contact_delta_threshold <= 0 ||
+        pwm_contact_delta_threshold > 1000 || pwm_free >= pwm_contact_threshold ||
+        pwm_contact_threshold > pwm_close_limit || pwm_hold_limit <= 0 ||
+        pwm_hold_limit > pwm_close_limit || pwm_close_limit > pwm_hard_limit || pwm_hard_limit > 1000)
+    {
+        return "MISSING_PWM_LIMITS";
+    }
+    if (current_contact_ma <= 0 || current_contact_ma > current_close_limit_ma ||
+        current_hold_limit_ma <= 0 || current_hold_limit_ma > current_close_limit_ma ||
+        current_close_limit_ma > current_hard_limit_ma || current_hard_limit_ma > 32767 ||
+        temperature_warning_c <= 0 || temperature_stop_c <= temperature_warning_c ||
+        temperature_stop_c > 255)
+    {
+        return "MISSING_CURRENT_OR_TEMPERATURE_LIMITS";
+    }
+    if (!finite_range(contact_error_deg, 0.1, max_following_error_deg) ||
+        !finite_range(contact_min_fraction, 0, 1) || !finite_range(contact_max_fraction, 0, 1) ||
+        contact_min_fraction >= contact_max_fraction || contact_max_fraction >= 1 ||
+        contact_confirm_ms <= 0 || startup_guard_ms < 0 || filter_ms <= 0)
+    {
+        return "MISSING_CONTACT_CALIBRATION";
+    }
+    if (feedback_timeout_ms <= 0 || serial_response_timeout_ms <= 0 || serial_response_timeout_ms > 5000 ||
+        read_max_retries < 0 || read_max_retries > 1 || max_feedback_failures < 1 ||
+        motion_timeout_ms <= 0 || max_close_duration_ms <= 0 || max_hold_duration_ms <= 0 ||
+        hold_overload_duration_ms <= 0)
+    {
+        return "MISSING_TIME_LIMITS";
+    }
+    if (!finite_range(hold_drift_deg, 0.1, std::abs(open_position_deg - close_limit_deg)) ||
+        !finite_range(max_unload_deg, 0, hold_drift_deg) ||
+        !finite_range(unload_step_deg, 0, max_unload_deg) ||
+        ((unload_step_deg == 0) != (max_unload_deg == 0)) || (unload_step_deg > 0 && unload_step_deg < 0.1))
+    {
+        return "INVALID_HOLD_UNLOAD";
+    }
+    return {};
 }
-} // namespace ds485_driver
+const char *Name(Phase p)
+{
+    switch (p)
+    {
+    case Phase::Uninitialized:
+        return "UNINITIALIZED";
+    case Phase::Ready:
+        return "READY";
+    case Phase::Opening:
+        return "OPENING";
+    case Phase::Closing:
+        return "CLOSING";
+    case Phase::Contact:
+        return "CONTACT_DETECTED";
+    case Phase::Holding:
+        return "HOLDING";
+    case Phase::Releasing:
+        return "RELEASING";
+    case Phase::Empty:
+        return "EMPTY_CLOSED";
+    case Phase::Recovering:
+        return "RECOVERING";
+    case Phase::Fault:
+        return "FAULT";
+    }
+    return "UNKNOWN";
+}
+void GripperController::Transition(Phase p, const std::string &why)
+{
+    phase_ = p;
+    reason_ = why;
+}
+bool GripperController::Moving() const
+{
+    return phase_ == Phase::Closing || phase_ == Phase::Opening || phase_ == Phase::Releasing;
+}
+bool GripperController::Monitoring() const
+{
+    return Moving() || phase_ == Phase::Holding || phase_ == Phase::Contact;
+}
+bool GripperController::Latched() const
+{
+    return phase_ == Phase::Fault || phase_ == Phase::Recovering;
+}
+std::string GripperController::Check(const ServoStatus &s, double now) const
+{
+    if (!s.valid || now < s.sampled_ms || now - s.sampled_ms > cfg.feedback_timeout_ms)
+    {
+        return "FEEDBACK_STALE";
+    }
+    if (s.fault)
+    {
+        return "DEVICE_FAULT " + ds485::FaultText(s.state);
+    }
+    if (s.temperature >= cfg.temperature_stop_c)
+    {
+        return "OVER_TEMPERATURE";
+    }
+    if (std::abs(int(s.pwm)) >= cfg.pwm_hard_limit)
+    {
+        return "PWM_HARD_LIMIT";
+    }
+    if (std::abs(int(s.current)) >= cfg.current_hard_limit_ma)
+    {
+        return "CURRENT_HARD_LIMIT";
+    }
+    const double q = s.angle / 10.;
+    if (q < std::min(cfg.open_position_deg, cfg.close_limit_deg) - cfg.tolerance_deg ||
+        q > std::max(cfg.open_position_deg, cfg.close_limit_deg) + cfg.tolerance_deg)
+    {
+        return "MECHANICAL_LIMIT";
+    }
+    return {};
+}
+bool GripperController::Ready(const ServoStatus &s, double now)
+{
+    auto error = cfg.Validate();
+    if (error.empty())
+    {
+        error = Check(s, now);
+    }
+    if (!error.empty())
+    {
+        reason_ = error;
+        return false;
+    }
+    sample_ = s.sampled_ms;
+    missed_ = 0;
+    Transition(Phase::Ready, "READY");
+    return true;
+}
+bool GripperController::Start(
+    const ServoStatus &s, int32_t target, double speed, bool grasp, double now, int timeout_ms)
+{
+    if (Latched())
+    {
+        return false;
+    }
+    bool releasing = phase_ == Phase::Holding;
+    if (!Ready(s, now))
+    {
+        return false;
+    }
+    goal_ = target / 10.;
+    if (!finite_range(goal_, std::min(cfg.open_position_deg, cfg.close_limit_deg),
+            std::max(cfg.open_position_deg, cfg.close_limit_deg)) ||
+        !finite_range(speed, 0.01, 65535) || timeout_ms <= 0)
+    {
+        reason_ = "INVALID_GOAL";
+        return false;
+    }
+    cmd_ = planned_ = s.angle / 10.;
+    warm_ = s.temperature >= cfg.temperature_warning_c;
+    bool closing = Direction() * (goal_ - cmd_) >= 0;
+    speed_ = std::min(speed, cfg.close_velocity_deg_s);
+    grasp_ = grasp;
+    start_ = now;
+    deadline_ =
+        now + std::min(timeout_ms, closing ? std::min(cfg.motion_timeout_ms, cfg.max_close_duration_ms)
+                                           : cfg.motion_timeout_ms);
+    velocity_ = 0;
+    last_send_ = contact_since_ = overload_since_ = -1;
+    arrivals_ = 0;
+    pwm_ = peak_pwm_ = std::abs(int(s.pwm));
+    current_ = peak_current_ = std::abs(int(s.current));
+    unload_ = max_age_ = max_jitter_ = 0;
+    Transition(closing ? Phase::Closing : (releasing ? Phase::Releasing : Phase::Opening), "NEW_GOAL");
+    return true;
+}
+Decision GripperController::Fail(const std::string &why, bool communication)
+{
+    Transition(communication ? Phase::Recovering : Phase::Fault, why);
+    return {Action::Stop, 0};
+}
+Decision GripperController::Lost(double now, const std::string &why)
+{
+    ++missed_;
+    if (sample_ >= 0)
+    {
+        max_age_ = std::max(max_age_, now - sample_);
+    }
+    if (phase_ == Phase::Fault)
+    {
+        return {};
+    }
+    if (phase_ == Phase::Recovering)
+    {
+        if (missed_ >= unsigned(cfg.max_feedback_failures) || max_age_ >= cfg.feedback_timeout_ms)
+        {
+            Transition(Phase::Fault, "FEEDBACK_STALE " + why);
+        }
+        return {};
+    }
+    return Fail("FEEDBACK_STALE " + why, true);
+}
+void GripperController::Sent(int32_t target, double now)
+{
+    cmd_ = target / 10.;
+    last_send_ = now;
+}
+void GripperController::Held(double now)
+{
+    hold_start_ = now;
+    Transition(Phase::Holding, "GRASPED");
+}
+void GripperController::Cancel(bool confirmed)
+{
+    if (!confirmed)
+    {
+        StopUnconfirmed();
+        return;
+    }
+    if (!Latched())
+    {
+        Transition(Phase::Ready, "CANCELED");
+    }
+}
+void GripperController::StopUnconfirmed()
+{
+    if (reason_.find("STOP_UNCONFIRMED") == std::string::npos)
+    {
+        reason_ += " STOP_UNCONFIRMED";
+    }
+    phase_ = Phase::Fault;
+}
+Decision GripperController::Step(const ServoStatus &s, double now)
+{
+    if (!Monitoring())
+    {
+        return {};
+    }
+    const double previous = sample_;
+    if (!s.valid || s.sampled_ms <= previous || now - s.sampled_ms > cfg.feedback_timeout_ms)
+    {
+        return Lost(now, "NO_FRESH_SAMPLE");
+    }
+    sample_ = s.sampled_ms;
+    max_age_ = std::max(max_age_, now - sample_);
+    peak_pwm_ = std::max(peak_pwm_, double(std::abs(int(s.pwm))));
+    peak_current_ = std::max(peak_current_, double(std::abs(int(s.current))));
+    auto error = Check(s, now);
+    if (!error.empty())
+    {
+        return Fail(error, error == "FEEDBACK_STALE");
+    }
+    warm_ = s.temperature >= cfg.temperature_warning_c;
+    const double period = 1000. / cfg.control_frequency_hz;
+    const double elapsed = sample_ - previous;
+    max_jitter_ = std::max(max_jitter_, std::abs(elapsed - period));
+    const double dt = std::min(elapsed, period) / 1000.;
+    const double alpha = 1 - std::exp(-elapsed / cfg.filter_ms);
+    pwm_ += alpha * (std::abs(int(s.pwm)) - pwm_);
+    current_ += alpha * (std::abs(int(s.current)) - current_);
+    const double q = s.angle / 10.;
+    const double sign = Direction();
+    if (last_send_ >= 0 && std::abs((double(s.angle) + s.position_error) / 10. - cmd_) > cfg.tolerance_deg)
+    {
+        return Fail("TARGET_UNCONFIRMED", true);
+    }
+    if (Moving() && std::abs(cmd_ - q) > cfg.max_following_error_deg + 1e-8)
+    {
+        return Fail("FOLLOW_ERROR");
+    }
+    if (phase_ == Phase::Holding)
+    {
+        if (now - hold_start_ >= cfg.max_hold_duration_ms)
+        {
+            return Fail("HOLD_DURATION");
+        }
+        if (std::abs(q - hold_anchor_) > cfg.hold_drift_deg)
+        {
+            return Fail("HOLD_SLIP");
+        }
+        if (pwm_ < cfg.pwm_hold_limit && current_ < cfg.current_hold_limit_ma)
+        {
+            overload_since_ = -1;
+            return {};
+        }
+        if (overload_since_ < 0)
+        {
+            overload_since_ = now;
+        }
+        if (now - overload_since_ < cfg.hold_overload_duration_ms)
+        {
+            return {};
+        }
+        if (!cfg.unload_step_deg)
+        {
+            return Fail("CANNOT_HOLD_SAFELY");
+        }
+        // 停留后首次卸载先发送冻结点重建 0x69 节拍。下一周期仍超载时才卸载。
+        if (last_send_ < 0 || now - last_send_ > 50)
+        {
+            return {Action::Target, static_cast<int32_t>(std::lround(cmd_ * 10))};
+        }
+        double next = std::round((cmd_ - sign * cfg.unload_step_deg) * 10) / 10.;
+        const double step = std::abs(next - cmd_);
+        if (unload_ + step > cfg.max_unload_deg + 1e-8)
+        {
+            return Fail("CANNOT_HOLD_SAFELY");
+        }
+        if ((next - cfg.open_position_deg) * sign < 0)
+        {
+            return Fail("UNLOAD_LIMIT");
+        }
+        unload_ += step;
+        overload_since_ = now;
+        return {Action::Target, static_cast<int32_t>(std::lround(next * 10))};
+    }
+    if (now >= deadline_)
+    {
+        return Fail("MOTION_TIMEOUT");
+    }
+    if (last_send_ >= 0 && now - last_send_ > 50)
+    {
+        return Fail("CONTROL_CADENCE_LOST", true);
+    }
+    const double span = cfg.close_limit_deg - cfg.open_position_deg;
+    const double fraction = (q - cfg.open_position_deg) / span;
+    const bool closing = phase_ == Phase::Closing;
+    bool contact =
+        closing && now - start_ >= cfg.startup_guard_ms && fraction >= cfg.contact_min_fraction &&
+        fraction <= cfg.contact_max_fraction &&
+        (pwm_ >= cfg.pwm_contact_threshold || pwm_ - cfg.pwm_free >= cfg.pwm_contact_delta_threshold) &&
+        (current_ >= cfg.current_contact_ma || sign * s.position_error / 10. >= cfg.contact_error_deg);
+    if (contact && std::abs(q - cfg.open_position_deg) > cfg.tolerance_deg &&
+        std::abs(q - cfg.close_limit_deg) > cfg.tolerance_deg)
+    {
+        if (contact_since_ < 0)
+        {
+            contact_since_ = sample_;
+        }
+        if (sample_ - contact_since_ >= cfg.contact_confirm_ms)
+        {
+            hold_anchor_ = q;
+            Transition(Phase::Contact, "PWM_CONTACT");
+            return {Action::HoldLimits, 0};
+        }
+        // 疑似接触期间维持上一目标，只确认负载，不继续增加预紧。
+        return {Action::Target, static_cast<int32_t>(std::lround(cmd_ * 10))};
+    }
+    contact_since_ = -1;
+    if (std::abs(cmd_ - goal_) < 0.05 && std::abs(q - goal_) <= cfg.tolerance_deg && !s.moving)
+    {
+        if (++arrivals_ >= 2)
+        {
+            if (grasp_)
+            {
+                Transition(Phase::Empty, "EMPTY_CLOSED");
+                return {Action::Empty, 0};
+            }
+            Transition(Phase::Ready, "ARRIVED");
+            return {Action::Arrived, 0};
+        }
+    }
+    else
+    {
+        arrivals_ = 0;
+    }
+    const double direction = closing ? sign : -sign;
+    const double remaining = std::max(0., direction * (goal_ - planned_));
+    const double braking = std::sqrt(2 * cfg.close_acceleration_deg_s2 * remaining);
+    const double desired = std::min(speed_, braking);
+    const double dv = cfg.close_acceleration_deg_s2 * dt;
+    velocity_ = std::clamp(desired, std::max(0., velocity_ - dv), velocity_ + dv);
+    const double room = cfg.max_following_error_deg - direction * (planned_ - q);
+    planned_ += direction * std::min({velocity_ * dt, remaining, std::max(0., room)});
+    // 向实际位置方向取整，量化本身不能突破领先量或机械限位。
+    double ticks = direction > 0 ? std::floor(planned_ * 10 + 1e-8) : std::ceil(planned_ * 10 - 1e-8);
+    if (!finite_range(ticks, -32768, 32767))
+    {
+        return Fail("TARGET_OUT_OF_RANGE");
+    }
+    return {Action::Target, static_cast<int32_t>(ticks)};
+}
+} // namespace ds485

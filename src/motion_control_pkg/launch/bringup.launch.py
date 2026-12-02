@@ -19,8 +19,7 @@ def generate_launch_description():
     
     motion_control_pkg = FindPackageShare('motion_control_pkg').find('motion_control_pkg')
     head_home_file = os.path.join(motion_control_pkg, 'config', 'head_startup_home.yaml')
-    # param_file = os.path.join(motion_control_pkg, 'launch', 'config', 'motion_control_config.yaml')
-    param_file = "/opt/onecube/motion_control/config/motion_control_config.yaml"
+    param_file = os.path.join(motion_control_pkg, 'launch', 'config', 'motion_control_config.yaml')
 
     driver_config = LaunchConfiguration('driver_config')
     
@@ -38,18 +37,6 @@ def generate_launch_description():
                 default_value='2',
                 choices=['1', '2', '4'],
                 description='Planning workers: 1 serial, 2/4 parallel validation; dual-arm IK uses two',
-            ),
-            DeclareLaunchArgument(
-                'ds485_control_strategy', default_value='position', choices=['position', 'torque'],
-                description='Select DS485 position commands or constant PWM in the motion process',
-            ),
-            DeclareLaunchArgument(
-                'wbc_static_com_enabled', default_value='false', choices=['true', 'false'],
-                description='Enable the static COM support constraint on this launch',
-            ),
-            DeclareLaunchArgument(
-                'wbc_dynamic_zmp_enabled', default_value='false', choices=['true', 'false'],
-                description='Enable dynamic ZMP checking (requires wbc_static_com_enabled)',
             ),
             DeclareLaunchArgument(
                 'driver_config',
@@ -99,12 +86,6 @@ def generate_launch_description():
                         'active_arm_configuration': active_arm_configuration,
                         'planning_worker_count': ParameterValue(
                             LaunchConfiguration('planning_worker_count'), value_type=int),
-                        'ds485_control_strategy': ParameterValue(
-                            LaunchConfiguration('ds485_control_strategy'), value_type=str),
-                        'wbc_static_com_enabled': ParameterValue(
-                            LaunchConfiguration('wbc_static_com_enabled'), value_type=bool),
-                        'wbc_dynamic_zmp_enabled': ParameterValue(
-                            LaunchConfiguration('wbc_dynamic_zmp_enabled'), value_type=bool),
                         'collision_pointcloud_topic': LaunchConfiguration('collision_pointcloud_topic'),
                         'ik_recovery_enabled': ParameterValue(LaunchConfiguration('ik_recovery_enabled'), value_type=bool),
                         'ik_recovery_seed_count': ParameterValue(LaunchConfiguration('ik_recovery_seed_count'), value_type=int),

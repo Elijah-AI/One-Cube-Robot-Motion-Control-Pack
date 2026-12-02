@@ -11,13 +11,15 @@ g++ -std=c++17 -pthread -Wall -Wextra -O0 -g \
     test/test_bus_worker.cpp \
     test/test_trajectory.cpp \
     test/test_transaction.cpp \
+    test/test_servo_group.cpp \
     test/test_ds485.cpp \
     test/fake_servo_port.cpp \
     src/servo/ds485_protocol.cpp \
     src/servo/serial_transaction.cpp \
     src/servo/ds485_protection.cpp \
     src/servo/ds485_servo.cpp \
-    src/gripper/trajectory_controller.cpp \
+    src/servo/ds485_servo_group.cpp \
+    src/gripper/gripper_controller.cpp \
     src/rs485/bus_worker.cpp \
     src/gripper/ds485_gripper.cpp \
     -o build_test/ds485_offline_test

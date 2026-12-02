@@ -37,12 +37,11 @@ endif()
 find_package(ament_index_cpp REQUIRED)
 find_package(rclcpp_action REQUIRED)
 find_package(std_srvs REQUIRED)
+find_package(ds485_driver REQUIRED)
 find_package(tf2 REQUIRED)
 find_package(tf2_ros REQUIRED)
 find_package(tf2_geometry_msgs REQUIRED)
 find_package(com_interfaces REQUIRED)
-find_package(ds485_interfaces REQUIRED)
-find_package(ds485_driver REQUIRED)
 # --- 查找可通过 apt 安装的第三方库 ---
 # find_package(glfw3 REQUIRED)
 # find_package(console_bridge REQUIRED)
@@ -222,8 +221,6 @@ set(SOURCES
     src/leg_body_motion_execution.cpp
     src/whole_body_module.cpp
     src/common/gripper/Modbus_Jodell.cpp
-    # 自制夹爪：德晟串口总线舵机（第五版协议），经机械臂末端透传
-    # Legacy DS485 protocol sources are retained only for offline regression fixtures.
     # src/common/ctrl/PVT_ctrl.cpp
     # src/common/mpc/mpc.cpp
     # src/common/pino/pino_kin_dyn.cpp
@@ -254,14 +251,12 @@ else()
     endif()
 endif()
 
-# The independent ds485_ws exports the control library; motion contains no driver copy.
-list(APPEND SOURCES src/common/gripper/ds485_ros_bridge.cpp)
-
 # 创建可执行节点
 add_executable(motion_control_node ${SOURCES})
 
 # Shared production planning core, independent of hardware SDKs.
 add_library(motion_planning_core STATIC src/miracle_m_algo.cpp src/parallel_planning.cpp src/ik_recovery_client.cpp src/ik_recovery_solver.cpp src/motion/leg_body_orientation.cpp src/motion/leg_body_motion.cpp src/motion/tcp_level_constraint.cpp src/motion/rigid_grasp_constraint.cpp)
+target_sources(motion_planning_core PRIVATE src/motion/leader_follower_plan.cpp)
 target_include_directories(motion_planning_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/include/motion_control_pkg
@@ -270,6 +265,7 @@ target_compile_definitions(motion_planning_core PUBLIC BOOST_MPL_CFG_NO_PREPROCE
 ament_target_dependencies(motion_planning_core rclcpp sensor_msgs pcl_conversions com_interfaces)
 target_link_libraries(motion_planning_core
     wbc_model
+    dual_arm_sdk_core
     Threads::Threads
     Eigen3::Eigen pinocchio::pinocchio coal::coal ompl::ompl ruckig::ruckig
     toppra_lib ${sysCoreLibs} octomap octomath jsoncpp ${PCL_LIBRARIES})
@@ -294,7 +290,6 @@ target_compile_definitions(motion_control_node PRIVATE
 target_include_directories(motion_control_node PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/include/motion_control_pkg/ctrl
-    ${CMAKE_CURRENT_SOURCE_DIR}/include/motion_control_pkg/gripper
     ${CMAKE_CURRENT_SOURCE_DIR}/include/motion_control_pkg/mpc
     ${CMAKE_CURRENT_SOURCE_DIR}/include/motion_control_pkg/pino
     ${CMAKE_CURRENT_SOURCE_DIR}/include/motion_control_pkg/wbc
@@ -335,7 +330,6 @@ ament_target_dependencies(motion_control_node
     rclcpp
     rclcpp_action
     com_interfaces
-    ds485_interfaces
     std_msgs
     std_srvs
     rcl_interfaces
@@ -445,8 +439,7 @@ foreach(error_command arm_error body_error)
     install(PROGRAMS scripts/error_option DESTINATION lib/${PROJECT_NAME} RENAME ${error_command})
 endforeach()
 ament_environment_hooks("${CMAKE_CURRENT_SOURCE_DIR}/env-hooks/error_options_path.dsv")
-install(PROGRAMS scripts/joint_tf_pair scripts/ds485_gripper DESTINATION lib/${PROJECT_NAME})
-install(FILES doc/DS485_GRIPPER.md DESTINATION share/${PROJECT_NAME}/doc)
+install(PROGRAMS scripts/joint_tf_pair DESTINATION lib/${PROJECT_NAME})
 
 # 安装配置文件
 install(DIRECTORY config
@@ -455,7 +448,7 @@ install(DIRECTORY config
 
 install(FILES doc/ORDERLY_SHUTDOWN.txt DESTINATION share/${PROJECT_NAME}/doc)
 install(FILES doc/ROBOT_TF.md DESTINATION share/${PROJECT_NAME}/doc)
-install(FILES doc/TEACH_AND_RECOVERY.md doc/SDK_LIMITS_AND_TEACH_RELEASE.md
+install(FILES doc/TEACH_AND_RECOVERY.md doc/SDK_LIMITS_AND_TEACH_RELEASE.md doc/GX12-01_GRIPPER.md
     DESTINATION share/${PROJECT_NAME}/doc)
 
 install(DIRECTORY launch   
@@ -474,35 +467,19 @@ install(DIRECTORY launch
 
 # Offline regression: real URDF/Pinocchio, no vendor SDK or hardware node.
 if(BUILD_TESTING)
-    add_executable(test_ds485_ros_bridge test/test_ds485_ros_bridge.cpp
-        src/common/gripper/ds485_ros_bridge.cpp test/ds485/fake_servo_port.cpp)
-    target_include_directories(test_ds485_ros_bridge PRIVATE test/ds485)
-    target_link_libraries(test_ds485_ros_bridge ds485_driver::ds485_control dual_arm_sdk_core)
-    ament_target_dependencies(test_ds485_ros_bridge rclcpp rclcpp_action com_interfaces ds485_interfaces)
-    add_test(NAME ds485_ros_bridge COMMAND ${CMAKE_COMMAND} -E env
-        --unset=FASTRTPS_DEFAULT_PROFILES_FILE --unset=CYCLONEDDS_URI
-        ROS_DOMAIN_ID=187 ROS_LOCALHOST_ONLY=1 RMW_IMPLEMENTATION=rmw_fastrtps_cpp
-        $<TARGET_FILE:test_ds485_ros_bridge>)
-    set_tests_properties(ds485_ros_bridge PROPERTIES TIMEOUT 45 RUN_SERIAL TRUE)
-    add_executable(test_ds485_torque_host test/ds485/embedded_torque_host.cpp
-        src/common/gripper/ds485_ros_bridge.cpp ../ds485_driver/test/marvin_link_spy.cpp)
-    target_link_libraries(test_ds485_torque_host ds485_driver::ds485_control dual_arm_sdk_core)
-    ament_target_dependencies(test_ds485_torque_host rclcpp rclcpp_action com_interfaces ds485_interfaces std_srvs)
-    add_test(NAME ds485_torque_host COMMAND /usr/bin/python3 -B
-        "${CMAKE_CURRENT_SOURCE_DIR}/../ds485_driver/test/test_torque_pty.py"
-        $<TARGET_FILE:test_ds485_torque_host> --embedded)
-    set_tests_properties(ds485_torque_host PROPERTIES TIMEOUT 75 RUN_SERIAL TRUE)
-
-    find_package(Python3 REQUIRED COMPONENTS Interpreter)
-    add_test(NAME ds485_offline COMMAND ${Python3_EXECUTABLE}
-        ${CMAKE_CURRENT_SOURCE_DIR}/test/ds485/run_tests.py
-        --source ${CMAKE_CURRENT_SOURCE_DIR} --build-dir ${CMAKE_CURRENT_BINARY_DIR}/ds485_offline)
-    set_tests_properties(ds485_offline PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE)
+    add_executable(test_suction_collision test/suction_collision_test.cpp)
+    target_link_libraries(test_suction_collision motion_planning_core)
+    add_test(NAME suction_collision COMMAND test_suction_collision "${CMAKE_CURRENT_SOURCE_DIR}/../..")
+    set_tests_properties(suction_collision PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE)
     add_executable(test_sdk_arm_position_limits test/sdk_arm_position_limits_test.cpp)
     target_link_libraries(test_sdk_arm_position_limits motion_planning_core)
     add_dependencies(test_sdk_arm_position_limits ik_recovery_worker)
     add_test(NAME sdk_arm_position_limits COMMAND test_sdk_arm_position_limits "${CMAKE_CURRENT_SOURCE_DIR}/../..")
     set_tests_properties(sdk_arm_position_limits PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE)
+    add_executable(test_dual_arm_completion test/dual_arm_completion_test.cpp)
+    target_include_directories(test_dual_arm_completion PRIVATE include)
+    add_test(NAME dual_arm_completion COMMAND test_dual_arm_completion)
+    set_tests_properties(dual_arm_completion PROPERTIES TIMEOUT 10)
     add_executable(test_ik_seed_sampler test/ik_seed_sampler_test.cpp)
     target_include_directories(test_ik_seed_sampler PRIVATE include)
     add_test(NAME ik_seed_sampler COMMAND test_ik_seed_sampler)
@@ -512,15 +489,15 @@ if(BUILD_TESTING)
     add_test(NAME ik_recovery COMMAND test_ik_recovery "${CMAKE_CURRENT_SOURCE_DIR}/../..")
     set_tests_properties(ik_recovery PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE)
     get_filename_component(_rigid_interface_prefix "${com_interfaces_DIR}/../../.." ABSOLUTE)
-    foreach(rigid_test leg_rigid_grasp leg_rigid_execution)
-        add_executable(test_${rigid_test} test/${rigid_test}_test.cpp src/whole_body_module.cpp)
-        target_include_directories(test_${rigid_test} PRIVATE
+    foreach(wbc_test leg_rigid_grasp leg_rigid_execution leader_follower)
+        add_executable(test_${wbc_test} test/${wbc_test}_test.cpp src/whole_body_module.cpp)
+        target_include_directories(test_${wbc_test} PRIVATE
             $<TARGET_PROPERTY:motion_control_node,INCLUDE_DIRECTORIES>
             include/motion_control_pkg/MarvinSDK)
-        target_link_libraries(test_${rigid_test} motion_planning_core dual_arm_sdk_core)
-        ament_target_dependencies(test_${rigid_test} rclcpp_action tf2 tf2_ros tf2_geometry_msgs)
-        add_test(NAME ${rigid_test} COMMAND test_${rigid_test} "${CMAKE_CURRENT_SOURCE_DIR}/../..")
-        set_tests_properties(${rigid_test} PROPERTIES TIMEOUT 180
+        target_link_libraries(test_${wbc_test} motion_planning_core dual_arm_sdk_core)
+        ament_target_dependencies(test_${wbc_test} rclcpp_action tf2 tf2_ros tf2_geometry_msgs)
+        add_test(NAME ${wbc_test} COMMAND test_${wbc_test} "${CMAKE_CURRENT_SOURCE_DIR}/../..")
+        set_tests_properties(${wbc_test} PROPERTIES TIMEOUT 180
             ENVIRONMENT "ROS_DOMAIN_ID=225;ROS_LOCALHOST_ONLY=1;LD_LIBRARY_PATH=${_rigid_interface_prefix}/lib:$ENV{LD_LIBRARY_PATH};AMENT_PREFIX_PATH=${_rigid_interface_prefix}:$ENV{AMENT_PREFIX_PATH}"
             RUN_SERIAL TRUE)
     endforeach()
@@ -529,8 +506,6 @@ if(BUILD_TESTING)
     ament_target_dependencies(test_rigid_grasp com_interfaces)
     add_test(NAME rigid_grasp COMMAND test_rigid_grasp "${CMAKE_CURRENT_SOURCE_DIR}/../..")
     set_tests_properties(rigid_grasp PROPERTIES TIMEOUT 180)
-    add_test(NAME bringup_balance COMMAND /usr/bin/python3
-        "${CMAKE_CURRENT_SOURCE_DIR}/test/bringup_balance_test.py" "${CMAKE_CURRENT_SOURCE_DIR}")
     add_test(NAME robot_tf COMMAND /usr/bin/python3
         "${CMAKE_CURRENT_SOURCE_DIR}/test/robot_tf_test.py"
         "${CMAKE_CURRENT_SOURCE_DIR}")

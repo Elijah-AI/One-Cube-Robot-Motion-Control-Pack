@@ -1,3 +1,4 @@
+#include "motion_control_pkg/execution/enable_stationary_velocity.hpp"
 #include "motion_control_pkg/execution/shutdown_request.hpp"
 #include "motion_control_pkg/execution/motion_safety.hpp"
 #include "motion_control_pkg/execution/head_startup_home.hpp"
@@ -520,7 +521,7 @@ bool MotionSafety::validateRecoverySample(SafetyMask mask, const SafetySample& s
   }
   for (std::size_t j=0;j<c.joints.size();++j) {
     const auto& bound=c.joints[j];
-    const double speed_limit=require_stationary?std::min(.01,bound.velocity):bound.velocity;
+    const double speed_limit=require_stationary?std::min(enableStationaryVelocity(bound.name),bound.velocity):bound.velocity;
     if (!std::isfinite(sample.position[j]) || !std::isfinite(sample.velocity[j]) ||
         sample.position[j]<bound.lower || sample.position[j]>bound.upper ||
         std::abs(sample.velocity[j])>speed_limit) {

@@ -44,7 +44,7 @@ int main(int argc,char** argv) try {
     }
   }
   require(algo->updateChainJointsAngle("left_arm",l)==0 &&
-    algo->updateChainJointsAngle("right_arm",r)==0,"set horizontal fixture");
+    algo->updateChainJointsAngle("right_arm",r)==0,"set initial arm configuration");
   Q start;require(algo->getFullJointState(start),"read full fixture");
   const auto index=[&](const std::string& n){
     require(model.existJointName(n),"missing joint "+n);
@@ -76,7 +76,7 @@ int main(int argc,char** argv) try {
   out["grasp_position_tolerance_m"]=grasp.position_tolerance_m;
   out["grasp_orientation_tolerance_rad"]=grasp.orientation_tolerance_rad;
   out["collision_check_enabled"]=false;out["hardware_dispatch_enabled"]=false;
-  out["tool_profile"]=rigid?"user calibrated suction tools: z=.167, left xyzw=[.5,-.5,.5,.5], right=[.5,.5,.5,-.5]":"main_node source default: translation z=.1785, identity rotation";
+  out["tool_profile"]=rigid?"offline gripper fixture; flange-to-TCP transforms are recorded in this bundle":"main_node source default: translation z=.1785, identity rotation";
   out["left_tool"]=transform(lt);out["right_tool"]=transform(rt);
   out["joint_names"]=Json::Value(Json::arrayValue);
   for(const auto& n:names) out["joint_names"].append(n);
@@ -89,13 +89,15 @@ int main(int argc,char** argv) try {
                       const std::optional<Eigen::Isometry3d>& left_goal=std::nullopt,
                       const std::optional<Eigen::Isometry3d>& right_goal=std::nullopt) {
     require(full.size()>1,"empty or static scenario");
-    motion_control_pkg::motion::TcpLevelConstraint c(model,full.front(),true,true,lt,rt,tolerance);
-    std::string error;require(c.initialize(error),error);
-    const bool valid=c.validatePath(full,error);require(valid,name+": "+error);
+    std::string error;
     if(rigid) {
       motion_control_pkg::motion::RigidGraspConstraint coupled(model,full.front(),lt,rt,grasp);
       require(coupled.initialize(error),error);
       const bool ok=coupled.validatePath(full,error);require(ok,name+": "+error);
+    } else {
+      motion_control_pkg::motion::TcpLevelConstraint c(model,full.front(),true,true,lt,rt,tolerance);
+      require(c.initialize(error),error);
+      const bool ok=c.validatePath(full,error);require(ok,name+": "+error);
     }
     Json::Value scene;scene["name"]=name;scene["pipeline"]=pipeline;
     scene["duration_sec"]=(full.size()-1)*dt;
@@ -104,12 +106,6 @@ int main(int argc,char** argv) try {
     for(const auto& q:full) {
       Json::Value s;s["q"]=array(q);
       s["left_tcp"]=transform(fk(q,true));s["right_tcp"]=transform(fk(q,false));
-      if(rigid) {
-        Q legacy=full.front();
-        for(const char* n:{"leg_joint1","leg_joint2","leg_joint3","body_joint"}) legacy[index(n)]=q[index(n)];
-        const bool ok=c.projectConfiguration(legacy,error);require(ok,"legacy comparison: "+error);
-        s["legacy_q"]=array(legacy);
-      }
       scene["samples"].append(s);
     }
     out["scenarios"].append(scene);
@@ -139,14 +135,14 @@ int main(int argc,char** argv) try {
     save(kind,rigid?"production coupled rigid-grasp projection + TOPPRA":"production TcpLevelPlan + TOPPRA, prescribed lower-body path (not a MoveJoints Action)",expand(samples));
   }
   // Explicit invalid-target regression: never silently clip 180 degrees.
-  motion_control_pkg::motion::TcpLevelConstraint c(model,start,true,true,lt,rt,tolerance);
-  std::string error;require(c.initialize(error),error);
-  Q outside=start;outside[index("body_joint")]=std::acos(-1.);
-  require(!c.check(outside,error),"URDF must reject zero-to-180 target");
+  motion_control_pkg::motion::TcpLevelPlan check(!rigid,model,start,true,true,true,lt,rt,tolerance,grasp);
+  std::string error;require(check.initialize(error),error);
+  Q outside=rest;outside[17]=std::acos(-1.);
+  require(!check.validate({outside},error),"URDF must reject zero-to-180 target");
   out["negative_checks"]["waist_180_rejected"]=true;
   out["negative_checks"]["waist_180_reason"]=error;
-  outside=start;outside[index("leg_joint1")]=.15;
-  require(!c.check(outside,error),"uncompensated tilt must be detected");
+  outside=rest;outside[14]=.15;
+  require(!check.validate({outside},error),"uncompensated tilt must be detected");
   out["negative_checks"]["uncompensated_tilt_rejected"]=true;
 
   rclcpp::init(0,nullptr);

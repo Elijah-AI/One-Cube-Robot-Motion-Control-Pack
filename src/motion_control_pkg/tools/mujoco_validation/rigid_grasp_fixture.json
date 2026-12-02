@@ -1,7 +1,7 @@
 {
-  "description": "GX12-02 top-suction test fixture. Both TCP +Z axes point down at a 0.50 m spacing with the fixed test tool transforms.",
-  "left_tool_tf": [0, 0, 0.167, 0.5, -0.5, 0.5, 0.5],
-  "right_tool_tf": [0, 0, 0.167, 0.5, 0.5, 0.5, -0.5],
-  "left_joints": [1.7235360148075896, -1.3273495221948677, -0.9755763349440866, -0.41771829175630626, -1.6249961564770612, 0.24669270035732394, -1.525475246740274],
-  "right_joints": [-1.75098286117556, -1.3108930969761452, 0.9945920750421361, -0.45439595523896903, 1.6380505820297164, 0.24088859616423, 1.499140646641817]
+  "description": "Offline gripper fixture with inclined TCPs and different starting heights. Tool transforms are illustrative.",
+  "left_tool_tf": [0, 0, 0.2205, 0, 0.382683432365, 0, 0.923879532511],
+  "right_tool_tf": [0, 0, 0.2205, 0, -0.382683432365, 0, 0.923879532511],
+  "left_joints": [0.8, -0.71, 0.53, -0.95, -0.37, -0.16, -0.34],
+  "right_joints": [-0.57, -0.86, -0.58, -0.87, 0.7, 0.035, 0.57]
 }

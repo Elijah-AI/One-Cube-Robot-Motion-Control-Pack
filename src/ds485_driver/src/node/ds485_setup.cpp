@@ -2,11 +2,19 @@
 #include <rcutils/logging.h>
 #include "ds485_driver/marvin_rs485_port.h"
 #include "ds485_driver/serial_rs485_port.h"
+#include <algorithm>
 #include <cmath>
 #include <limits>
+#include <string>
 #include <sys/stat.h>
 namespace
 {
+// 单帧 0x83 可容纳更多，但每多一台，停止确认和逐台读反馈都要多占一轮总线。
+constexpr int kMaxServosPerSide = 8;
+// 多台同步帧启动确认的下限，至少覆盖固件起转和一轮反馈。
+constexpr int kMinStartConfirmMs = 50;
+// 多台共线的最小发送间隔。
+constexpr int kMinSharedGapMs = 2;
 int32_t Tenth(double angle)
 {
     return static_cast<int32_t>(std::lround(angle * 10));
@@ -91,6 +99,12 @@ bool Ds485Node::LoadSide(int index, const std::string &name)
     std::string device = Setting<std::string>(p + "serial_device", "/dev/ttyUSB0");
     int64_t baud = Setting<int64_t>(p + "serial_baud", 115200);
     int64_t servo_id = Setting<int64_t>(p + "servo_id", 1);
+    // 本侧从站：servo_ids 明确列出；未列出时由 servo_count 从 servo_id 起连续编号。0 = 未指定。
+    const int64_t servo_count = Setting<int64_t>(p + "servo_count", 0);
+    const auto servo_ids = Setting<std::vector<int64_t>>(p + "servo_ids", std::vector<int64_t>{});
+    const auto directions = Setting<std::vector<int64_t>>(p + "servo_directions", std::vector<int64_t>{});
+    const std::string sync_write = Setting<std::string>(p + "sync_write", "multi_id");
+    const int64_t start_confirm_ms = Setting<int64_t>(p + "start_confirm_ms", 200);
     int64_t gap_ms = Setting<int64_t>(p + "gap_ms", 10);
     int64_t timeout_ms = Setting<int64_t>(p + "timeout_ms", 300);
 
@@ -146,9 +160,86 @@ bool Ds485Node::LoadSide(int index, const std::string &name)
     }
 
     // ---------- 参数检查 ----------
-    if (servo_id < 0 || servo_id > 250)
+    if (servo_count < 0 || servo_count > kMaxServosPerSide)
     {
-        RCLCPP_ERROR(get_logger(), "[%s] servo_id 范围为 0~250", name.c_str());
+        RCLCPP_ERROR(get_logger(), "[%s] servo_count 范围为 0~%d（0 表示按 servo_ids 或 1 台）", name.c_str(),
+            kMaxServosPerSide);
+        return false;
+    }
+    std::vector<int64_t> ids = servo_ids;
+    if (ids.empty())
+    {
+        for (int64_t i = 0; i < std::max<int64_t>(servo_count, 1); ++i)
+        {
+            ids.push_back(servo_id + i);
+        }
+    }
+    else if (servo_count > 0 && servo_count != static_cast<int64_t>(ids.size()))
+    {
+        RCLCPP_ERROR(get_logger(), "[%s] servo_count=%ld 与 servo_ids 的 %zu 台不一致", name.c_str(),
+            static_cast<long>(servo_count), ids.size());
+        return false;
+    }
+    if (ids.size() > static_cast<size_t>(kMaxServosPerSide))
+    {
+        RCLCPP_ERROR(get_logger(), "[%s] 每侧最多 %d 台舵机", name.c_str(), kMaxServosPerSide);
+        return false;
+    }
+    std::set<int64_t> unique;
+    for (int64_t id : ids)
+    {
+        if (id < 0 || id > DS485_ID_MAX || !unique.insert(id).second)
+        {
+            RCLCPP_ERROR(get_logger(), "[%s] 舵机 ID 必须为 0~250 且互不重复", name.c_str());
+            return false;
+        }
+    }
+    if (!directions.empty() && directions.size() != ids.size())
+    {
+        RCLCPP_ERROR(get_logger(), "[%s] servo_directions 须与舵机数量相同", name.c_str());
+        return false;
+    }
+    for (int64_t direction : directions)
+    {
+        if (direction != 1 && direction != -1)
+        {
+            RCLCPP_ERROR(get_logger(), "[%s] servo_directions 只能填 1 或 -1", name.c_str());
+            return false;
+        }
+    }
+    ds485::SyncWrite sync = ds485::SyncWrite::MultiId;
+    if (!ds485::ParseSyncWrite(sync_write, &sync))
+    {
+        RCLCPP_ERROR(get_logger(), "[%s] sync_write 只能是 multi_id、staged 或 sequential", name.c_str());
+        return false;
+    }
+    if (start_confirm_ms < 0 || start_confirm_ms > 5000)
+    {
+        RCLCPP_ERROR(get_logger(), "[%s] start_confirm_ms 范围 0~5000", name.c_str());
+        return false;
+    }
+    if (ids.size() > 1 && sync != ds485::SyncWrite::Sequential && start_confirm_ms < kMinStartConfirmMs)
+    {
+        // 同步帧没有应答，启动确认是发现某台漏收的唯一途径，不允许关闭。
+        RCLCPP_ERROR(get_logger(),
+            "[%s] 多台使用 %s 时 start_confirm_ms 不能小于 %d（同步帧无应答，须靠反馈确认每台启动）。"
+            "不需要确认时改用 sync_write: sequential",
+            name.c_str(), sync_write.c_str(), kMinStartConfirmMs);
+        return false;
+    }
+    if (ids.size() > 1 && gap_ms < kMinSharedGapMs)
+    {
+        // 多台共线时，上一台回包结束到下一帧之间要留出收发器换向时间。
+        RCLCPP_ERROR(get_logger(), "[%s] 一侧多台时 gap_ms 不能小于 %d", name.c_str(), kMinSharedGapMs);
+        return false;
+    }
+    if (!torque_mode_ && ids.size() > 1)
+    {
+        // 位置轨迹、接触和保持按单台标定，多台同轴时不能只驱动其中一台。
+        RCLCPP_ERROR(get_logger(),
+            "[%s] position 模式每侧只支持 1 台舵机，当前配置 %zu 台。多台请用 control:=torque，"
+            "或把 servo_ids 改为单台",
+            name.c_str(), ids.size());
         return false;
     }
     if (gap_ms < 0 || gap_ms > 1000 || timeout_ms < 10 || timeout_ms > 5000)
@@ -221,12 +312,30 @@ bool Ds485Node::LoadSide(int index, const std::string &name)
         return false;
     }
     // ---------- 第 2 层：舵机 ----------
-    s.servo.reset(new Ds485Servo(s.port.get(), (uint8_t)servo_id));
+    // 同一总线的全部舵机共用事务管理器：一问一答、超时隔离和统计都按整条总线计算。
+    s.transactions = std::make_unique<ds485::SerialTransactionManager>(s.port.get());
     s.gap_ms = static_cast<int>(gap_ms);
-    s.servo->SetTiming(s.gap_ms, cfg.serial_response_timeout_ms);
+    std::vector<Ds485Servo *> members;
+    std::string id_text;
+    for (size_t i = 0; i < ids.size(); ++i)
+    {
+        Motor m;
+        m.servo.reset(new Ds485Servo(s.port.get(), static_cast<uint8_t>(ids[i]), s.transactions.get()));
+        m.direction = directions.empty() ? 1 : static_cast<int>(directions[i]);
+        m.servo->SetTiming(s.gap_ms, cfg.serial_response_timeout_ms);
+        members.push_back(m.servo.get());
+        id_text += (id_text.empty() ? "" : ",") + std::to_string(ids[i]) + (m.direction < 0 ? "(-)" : "");
+        s.motors.push_back(std::move(m));
+    }
+    s.servo = s.motors[0].servo.get();
+    // 单台时普通写能校验短应答，同步写没有意义。
+    s.group = std::make_unique<ds485::Ds485ServoGroup>(
+        members, ids.size() == 1 ? ds485::SyncWrite::Sequential : sync);
+    s.start_confirm_ms = static_cast<int>(start_confirm_ms);
     s.control = std::make_unique<ds485::GripperController>(cfg);
-    auto &transactions = s.servo->Transactions();
+    auto &transactions = *s.transactions;
     transactions.Options(cfg.read_max_retries, raw_hex_);
+    transactions.SharedBus(s.motors.size() > 1);
     transactions.Logger(
         [this, &s](bool warning, const std::string &line)
     {
@@ -250,13 +359,17 @@ bool Ds485Node::LoadSide(int index, const std::string &name)
         }
     }, [this]
     { return rcutils_logging_logger_is_enabled_for(get_logger().get_name(), RCUTILS_LOG_SEVERITY_DEBUG); });
-    if (!torque_mode_ && !s.servo->SetProtectionConfig(protection))
+    for (auto &m : s.motors)
     {
-        RCLCPP_ERROR(get_logger(), "[%s] %s", name.c_str(), s.servo->LastError().c_str());
-        return false;
+        if (!torque_mode_ && !m.servo->SetProtectionConfig(protection))
+        {
+            RCLCPP_ERROR(get_logger(), "[%s] %s", name.c_str(), m.servo->LastError().c_str());
+            return false;
+        }
+        // 保护日志正文已带舵机 ID。
+        m.servo->SetFaultLogger([this, name](const std::string &message)
+        { RCLCPP_WARN(get_logger(), "[%s] %s", name.c_str(), message.c_str()); });
     }
-    s.servo->SetFaultLogger([this, name](const std::string &message)
-    { RCLCPP_WARN(get_logger(), "[%s] %s", name.c_str(), message.c_str()); });
 
     // ---------- 第 3 层：夹爪 ----------
     GripperConfig c;
@@ -268,11 +381,13 @@ bool Ds485Node::LoadSide(int index, const std::string &name)
     c.tolerance = Tenth(tolerance_deg);
     c.still_band = Tenth(still_band_deg);
     c.blocked_samples = (int)blocked_samples;
-    s.gripper.reset(new Ds485Gripper(s.servo.get()));
+    s.gripper.reset(new Ds485Gripper(s.servo));
     s.gripper->SetConfig(c);
 
-    RCLCPP_INFO(get_logger(), "[%s] 总线 %s，舵机 ID %d，张开 %.1f° / 闭合 %.1f°，默认 PWM %d",
-        name.c_str(), s.port->Name().c_str(), (int)servo_id, open_deg, close_deg, (int)default_pwm);
+    RCLCPP_INFO(get_logger(),
+        "[%s] 总线 %s，舵机 ID %s（%zu 台，同步方式 %s，启动确认 %d ms），张开 %.1f° / 闭合 %.1f°，默认 PWM %d",
+        name.c_str(), s.port->Name().c_str(), id_text.c_str(), s.motors.size(), ds485::Name(s.group->Mode()),
+        s.motors.size() > 1 ? s.start_confirm_ms : 0, open_deg, close_deg, (int)default_pwm);
     return true;
 }
 
@@ -342,7 +457,7 @@ void Ds485Node::Shutdown()
         {
             if (torque_mode_)
             {
-                if (s.touched || s.torque.original_mode)
+                if (s.touched || ModePending(s))
                 {
                     StopMotor(s, "SHUTDOWN");
                 }

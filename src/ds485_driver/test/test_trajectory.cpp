@@ -1,4 +1,4 @@
-#include "ds485_driver/trajectory_controller.h"
+#include "ds485_driver/gripper_controller.h"
 #include <cassert>
 #include <cmath>
 #include <cstdio>

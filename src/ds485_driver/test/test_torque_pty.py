@@ -92,28 +92,14 @@ def run(binary, directory, devices):
         return future.result()
 
     left, right = devices
-    busy = None
     try:
         assert client.wait_for_service(timeout_sec=5)
         until(lambda: all(i in states and states[i].feedback_valid for i in (0, 1)))
         assert not left.writes and not right.writes
-        if "--embedded" in sys.argv:
-            from std_srvs.srv import SetBool, Trigger
-            busy = node.create_client(Trigger, "/offline/left_busy")
-            assert busy.wait_for_service(timeout_sec=3)
-            assert not result(busy.call_async(Trigger.Request())).success
-            gate = node.create_client(SetBool, "/offline/gripper_admit")
-            assert gate.wait_for_service(timeout_sec=3)
-            refused = result(torque(0, 120, 200))
-            assert not refused.success and not refused.sent and refused.message == "HOST_DENIED"
-            assert not left.writes and not right.writes
-            # A stop remains available even while the host rejects new motion.
-            assert result(torque(1, 0)).stop_confirmed
-            assert result(gate.call_async(SetBool.Request(data=True))).success
         assert not result(torque(0, -1001)).success
         assert not result(torque(2, 1)).success
         assert not result(move.call_async(ServoMoveAngle.Request(side=0, angle_deg=10.0))).success
-        assert not left.commands and not right.commands
+        assert not left.writes and not right.writes
 
         finite = torque(0, 100, 200)
         until(lambda: left.pwm == 100)
@@ -157,17 +143,11 @@ def run(binary, directory, devices):
         assert not result(torque(0, 85)).success
         left.fault = 0
         assert result(torque(0, 90)).success
-        if busy:
-            assert result(busy.call_async(Trigger.Request())).success
         left.stuck_feedback = True
         failed = result(torque(0, 0))
         assert not failed.success and not failed.stop_confirmed, failed
-        if busy:
-            assert result(busy.call_async(Trigger.Request())).success
         left.stuck_feedback = False
         assert result(torque(0, 0)).stop_confirmed
-        if busy:
-            assert not result(busy.call_async(Trigger.Request())).success
         assert result(torque(1, 66)).success
         right.blackout = True
         until(lambda: states[1].phase == "STOP_UNCONFIRMED")
@@ -183,16 +163,6 @@ def run(binary, directory, devices):
         assert result(torque(0, 64)).success
         assert result(switch.call_async(ServoSetSwitch.Request(side=0, mode=0))).success
         assert left.pwm == 0 and left.reg[0x64] == bytes([0])
-        if busy:
-            # The production host fences motion and queues a brake before waiting for idle.
-            host_stop = node.create_client(Trigger, "/offline/host_stop")
-            assert host_stop.wait_for_service(timeout_sec=3)
-            assert result(torque(0, 45)).success
-            assert result(host_stop.call_async(Trigger.Request())).success
-            until(lambda: left.pwm == 0 and states[0].reason == "HOST_STOP" and states[0].stop_confirmed)
-            assert not result(busy.call_async(Trigger.Request())).success
-            assert not result(torque(0, 15)).success
-            assert result(gate.call_async(SetBool.Request(data=True))).success
         assert result(torque(0, 45)).success
         process.send_signal(signal.SIGINT)
         assert process.wait(timeout=5) == 0 and left.pwm == 0

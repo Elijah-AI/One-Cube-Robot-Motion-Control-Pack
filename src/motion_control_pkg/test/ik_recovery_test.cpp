@@ -1,5 +1,6 @@
 #include "motion_control_pkg/miracle_m_algo.hpp"
 #include "motion_control_pkg/motion/ik_recovery_transport.hpp"
+#include <pinocchio/algorithm/joint-configuration.hpp>
 #include <rcutils/logging.h>
 #include <atomic>
 #include <filesystem>
@@ -14,7 +15,26 @@
 using namespace motion_control_pkg::motion;
 using Pose=Eigen::Isometry3d;
 static void check(bool value,const std::string& error){if(!value)throw std::runtime_error(error);}
-static std::vector<double> values(const Json::Value& array){std::vector<double> q;for(const auto& x:array)q.push_back(x.asDouble());return q;}
+// The recorded suction model omits the four gripper joints in GX12-01.
+// Restore named coordinates and leave any extra joints at the model's neutral pose.
+static std::vector<double> fixtureConfig(const MiracleMAlgo& algo, const Json::Value& fixture, const char* field) {
+  const auto& names = fixture["joint_names"];
+  const auto& positions = fixture[field];
+  check(names.isArray() && positions.isArray() && names.size() == positions.size(), "invalid IK fixture layout");
+  const auto& model = algo.getModel();
+  const Eigen::VectorXd neutral = pinocchio::neutral(model);
+  std::vector<double> q(neutral.data(), neutral.data() + neutral.size());
+  std::vector<bool> seen(q.size());
+  for (Json::ArrayIndex i = 0; i < names.size(); ++i) {
+    const auto name = names[i].asString();
+    check(model.existJointName(name), "unknown fixture joint " + name);
+    const auto& joint = model.joints[model.getJointId(name)];
+    check(joint.nq() == 1 && !seen.at(joint.idx_q()), "invalid or duplicate fixture joint " + name);
+    seen[joint.idx_q()] = true;
+    q.at(joint.idx_q()) = positions[i].asDouble();
+  }
+  return q;
+}
 static Pose pose(const Json::Value& array){check(array.size()==16,"pose dimension");Pose p;for(int i=0;i<16;++i)p.matrix().data()[i]=array[i].asDouble();return p;}
 static double seconds(IkClock::time_point begin){return std::chrono::duration<double>(IkClock::now()-begin).count();}
 // A ROS process can already have hundreds of open DDS/device descriptors.
@@ -54,11 +74,13 @@ int main(int argc,char** argv) try {
   Json::Value fixtures;std::ifstream input(root+"/src/motion_control_pkg/test/fixtures/ik_recovery_failures.json");input>>fixtures;check(fixtures.size()==4,"failure fixtures");
   auto fixture=[&](const std::string& name){for(const auto& x:fixtures)if(x["name"]==name)return x;throw std::runtime_error("missing fixture");};
   const auto arm=fixture("left_arm_pose__failure_0"),dual=fixture("dual_arm_pose__failure_0");
-  auto start=values(arm["start_q"]),known=values(arm["known_target_q"]);const auto goal=pose(arm["left_goal_column_major"]);
   MiracleMAlgo algo(root+"/src/onecube_robot_description/urdf/onecube_robot_description.urdf",root+"/src");algo.setCollisionCheckMode(1);
+  const auto start = fixtureConfig(algo, arm, "start_q"), known = fixtureConfig(algo, arm, "known_target_q");
+  const auto dual_start = fixtureConfig(algo, dual, "start_q");
+  const auto goal = pose(arm["left_goal_column_major"]);
   std::vector<double> out;
   check(!algo.solveSingleArmCartesianIk(true,start,goal,out),"baseline fixture must fail without recovery");
-  check(!algo.solveDualArmCartesianIk(values(dual["start_q"]),pose(dual["left_goal_column_major"]),pose(dual["right_goal_column_major"]),out),"baseline dual fixture must fail");
+  check(!algo.solveDualArmCartesianIk(dual_start,pose(dual["left_goal_column_major"]),pose(dual["right_goal_column_major"]),out),"baseline dual fixture must fail");
   IkRecoveryOptions options;{BusyDescriptors busy;algo.configureIkRecovery(options);}
   check(algo.ikRecoveryStats().cpus.size()==std::min<std::size_t>(8,selectIkRecoveryCpus(8,{}).size()),"worker count");
   check(algo.solveSingleArmCartesianIk(true,known,goal,out),"primary success");
@@ -73,7 +95,7 @@ int main(int argc,char** argv) try {
     bool active=false;for(int j=1;j<=7;++j)active=active||i==algo.getModel().joints[algo.getModel().getJointId("Joint"+std::to_string(j)+"_L")].idx_q();
     if(!active)check(full[i]==start[i],"single-arm frozen joint");
   }
-  check(algo.solveDualArmCartesianIk(values(dual["start_q"]),pose(dual["left_goal_column_major"]),pose(dual["right_goal_column_major"]),out),"dual arm recovery");
+  check(algo.solveDualArmCartesianIk(dual_start,pose(dual["left_goal_column_major"]),pose(dual["right_goal_column_major"]),out),"dual arm recovery");
   std::cout<<"PASS primary-success bypass, real single/dual failure recovery, 24 seeds, FK and frozen joints\n";
 
   const auto before=algo.ikRecoveryStats().requests;
@@ -101,9 +123,9 @@ int main(int argc,char** argv) try {
   check(algo.solveSingleArmCartesianIk(true,start,goal,out),"pointcloud scene passed through workers");algo.removeExternalCollisionObject("recovery_cloud");algo.setCollisionCheckMode(1);
 
   const auto whole=fixture("whole_left__failure_0");Eigen::VectorXd result;
-  const auto whole_start=algo.toEigenConfig(values(whole["start_q"]));const auto whole_goal=pose(whole["left_goal_column_major"]);
+  const auto whole_start=algo.toEigenConfig(fixtureConfig(algo, whole, "start_q"));const auto whole_goal=pose(whole["left_goal_column_major"]);
   check(algo.solveWholeBodyIK(whole_start,whole_goal,std::nullopt,result,{1.,1.,1.,.2},0.,.000001,1,true),"whole-body failed primary recovery");
-  const auto waist=fixture("whole_left_waist__failure_0");const auto waist_start=algo.toEigenConfig(values(waist["start_q"]));
+  const auto waist=fixture("whole_left_waist__failure_0");const auto waist_start=algo.toEigenConfig(fixtureConfig(algo, waist, "start_q"));
   check(algo.solveWholeBodyIK(waist_start,pose(waist["left_goal_column_major"]),std::nullopt,result,{1.,1.,1.,.2},0.,.000001,1,true,true),"waist-only recovery");
   for(const auto name:{"leg_joint1","leg_joint2","leg_joint3"}){auto j=algo.getModel().joints[algo.getModel().getJointId(name)].idx_q();check(result[j]==waist_start[j],"waist-only frozen leg");}
   std::cout<<"PASS octree snapshot, whole-body and waist-only recovery\n";

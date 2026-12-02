@@ -1,8 +1,8 @@
 #include "motion_control_pkg/miracle_m_algo.hpp"
 #include "motion_control_pkg/motion/tcp_level_plan.hpp"
+#include "rigid_grasp_fixture.hpp"
 #include "com_interfaces/action/move_pose.hpp"
 #include "com_interfaces/rigid_grasp_goal.hpp"
-#include "rigid_grasp_fixture.hpp"
 #include <iostream>
 #include <stdexcept>
 using namespace motion_control_pkg;
@@ -12,11 +12,11 @@ void require(bool ok,const std::string& e) {if(!ok) throw std::runtime_error(e);
 int main(int argc,char** argv) try {
   require(argc==2,"expected repository");std::string root=argv[1];
   MiracleMAlgo algo(root+"/src/onecube_robot_description/urdf/onecube_robot_description.urdf",root+"/src");
-  RigidFixture fixture(algo,root);
   const auto& m=algo.getModel();
-  const auto& start=fixture.start;
+  const RigidFixture fixture(algo);
   const auto& lt=fixture.left_tool;
   const auto& rt=fixture.right_tool;
+  const Q& start=fixture.start;
   const auto idx=[&](const std::string& n){return m.joints[m.getJointId(n)].idx_q();};
   const motion::RigidGraspOptions options{true,.001,.005};std::string error;
   motion::RigidGraspConstraint grasp(m,start,lt,rt,options);
@@ -25,52 +25,52 @@ int main(int argc,char** argv) try {
   require(algo.getFramePoseAtConfiguration("base_link","gripper_base_l_link",start,l),"FK");
   require(algo.getFramePoseAtConfiguration("base_link","gripper_base_r_link",start,r),"FK");
   l=l*lt;r=r*rt;
+  require(std::abs(l.translation().z()-r.translation().z())>.02,"expected unequal gripper heights");
+  require(std::abs(l.rotation()(2,2))<.8 && std::abs(r.rotation()(2,2))<.8,"expected tilted grippers");
   require(grasp.checkTargets(l,r,error),error);
   auto shifted=r;shifted.translation().y()-=.01;
   require(!grasp.checkTargets(l,shifted,error),"stretch must reject");
   shifted=r;shifted.translation().z()+=.01;
-  require(!grasp.checkTargets(l,shifted,error),"different contact heights must reject");
+  require(!grasp.checkTargets(l,shifted,error),"changing only the follower height must reject");
+  shifted=r;shifted.translation()=l.translation()+Eigen::AngleAxisd(.04,Eigen::Vector3d::UnitZ())*
+      (r.translation()-l.translation());
+  require(!grasp.checkTargets(l,shifted,error),"keeping only the gripper separation distance is insufficient");
   shifted=r;shifted.linear()=Eigen::AngleAxisd(.1,Eigen::Vector3d::UnitZ()).toRotationMatrix()*r.rotation();
   require(!grasp.checkTargets(l,shifted,error),"relative yaw change must reject");
-  motion::TcpLevelConstraint legacy(m,start,true,true,lt,rt,.02);
-  require(legacy.initialize(error)&&legacy.checkTarget(false,shifted,error),"legacy yaw is unconstrained control");
+  motion::TcpLevelConstraint level(m,start,true,true,lt,rt,.02);
+  require(!level.initialize(error),"standalone TCP leveling must still reject this tilted start");
   Eigen::Isometry3d common=Eigen::Isometry3d::Identity();
-  common.linear()=Eigen::AngleAxisd(3.,Eigen::Vector3d::UnitZ()).toRotationMatrix();common.translation().z()=.1;
-  require(grasp.checkTargets(common*l,common*r,error),"common yaw/translation must stay free");
+  common.linear()=Eigen::AngleAxisd(.7,Eigen::Vector3d::UnitZ()).toRotationMatrix();
+  common.translation()<<.12,-.08,.10;
+  require(grasp.checkTargets(common*l,common*r,error),"world yaw and translation must preserve the initial tilt");
+  for(const Eigen::Vector3d& axis:std::array<Eigen::Vector3d,2>{Eigen::Vector3d::UnitX(),Eigen::Vector3d::UnitY()}) {
+    common.linear()=Eigen::AngleAxisd(.12,axis).toRotationMatrix();
+    const Eigen::Isometry3d left=common*l,right=common*r;
+    require((left.inverse()*right).isApprox(l.inverse()*r,1e-12),"invalid common rotation fixture");
+    require(!grasp.checkTargets(left,right,error),"common roll/pitch changed the measured box tilt");
+  }
+  // Rotate about the line of the contacts. Both heights and left_T_right
+  // stay unchanged while the initial box tilt relative to gravity changes.
+  const auto baseline=(r.translation()-l.translation()).normalized();
+  common.linear()=Eigen::AngleAxisd(.10,baseline).toRotationMatrix();
+  common.translation()=l.translation()-common.rotation()*l.translation();
+  require((common*l).translation().isApprox(l.translation()) && (common*r).translation().isApprox(r.translation()),
+          "invalid contact-axis rotation fixture");
+  require(!grasp.checkTargets(common*l,common*r,error),"contact-axis roll escaped box tilt checking");
+  // A small common roll falls within angular tolerance yet its lever arm
+  // changes the signed left/right contact height difference by more than 1 mm.
+  common.linear()=Eigen::AngleAxisd(.003,Eigen::Vector3d::UnitX()).toRotationMatrix();
+  const double initial_dz=l.translation().z()-r.translation().z();
+  const double final_dz=(common*l).translation().z()-(common*r).translation().z();
+  require(std::abs(final_dz-initial_dz)>options.position_tolerance_m &&
+          !grasp.checkTargets(common*l,common*r,error),"initial contact height difference escaped its tolerance");
   std::cout<<"PASS rigid geometry and rotated calibrated tools\n";
 
-  // Start with one tool facing up and the other oblique, 14 mm lower.
-  Eigen::Isometry3d left=l,right=r;
-  left.linear().setIdentity();
-  right.linear()=Eigen::AngleAxisd(.6,Eigen::Vector3d::UnitX()).toRotationMatrix();
-  right.translation().z()=left.translation().z()-.014;
-  const Eigen::Isometry3d left_tool=lt*l.inverse()*left,right_tool=rt*r.inverse()*right;
-  const motion::RigidGraspOptions captured{true,.002,.005,motion::GraspReference::MeasuredStart};
-  motion::RigidGraspConstraint carried(m,start,left_tool,right_tool,captured);
-  require(carried.initialize(error),error);
-  require(carried.checkTargets(common*left,common*right,error),"initial grasp must allow common yaw and translation");
-  auto altered=right;
-  altered.translation().y()+=.00199;
-  require(carried.checkTargets(left,altered,error),"relative drift within 2 mm rejected");
-  altered.translation().y()+=.00002;
-  require(!carried.checkTargets(left,altered,error),"relative drift above 2 mm accepted");
-  altered=right;altered.linear()=right.rotation()*Eigen::AngleAxisd(.006,Eigen::Vector3d::UnitZ());
-  require(!carried.checkTargets(left,altered,error),"relative rotation outside tolerance accepted");
-  auto tipped=Eigen::Isometry3d::Identity();
-  tipped.linear()=Eigen::AngleAxisd(.02,Eigen::Vector3d::UnitY()).toRotationMatrix();
-  require(!carried.checkTargets(tipped*left,tipped*right,error),"common pitch changed while preserving relative geometry");
-  tipped.linear()=Eigen::AngleAxisd(.0048,Eigen::Vector3d::UnitX()).toRotationMatrix();
-  const auto tipped_left=tipped*left,tipped_right=tipped*right;
-  const double dz=tipped_left.translation().z()-tipped_right.translation().z();
-  require(std::abs(dz-.014)>.002,"test requires more than 2 mm of signed height drift");
-  require(!carried.checkTargets(tipped_left,tipped_right,error),"height difference drift accepted within tilt tolerance");
-  motion::RigidGraspConstraint top_only(m,start,left_tool,right_tool,options);
-  require(!top_only.initialize(error),"top suction must still reject this start");
-  std::cout<<"PASS measured-start grasp and 2 mm relative position boundary\n";
-
   Q bent=start;bent[idx("leg_joint1")]=.2;
-  Path path{start,bent,start};const auto raw=path;
-  require(!grasp.validatePath(path,error),"uncompensated leg path must fail");
+  require(!grasp.validatePath({start,bent,start},error),"uncompensated leg pitch changed the box tilt");
+  Q distorted=bent;distorted[idx("Joint4_R")]+=.06;
+  require(!grasp.validatePath({start,distorted,start},error),"one-arm excursion must fail");
+  Path path{start,bent,start};
   const bool projected=grasp.projectPath(path,{},error);require(projected,error);
   require(path.front()==start&&path.back()==start,"endpoints changed");
   require(grasp.validatePath(path,error),error);
@@ -80,20 +80,16 @@ int main(int argc,char** argv) try {
       require(q[idx(n)]==start[idx(n)],"inactive joint changed");
   }
   require(std::abs(peak-.2)<1e-10,"leg waypoint lost");
-  Path invalid{start,bent};const auto before=invalid;
+  Path invalid{start,distorted};const auto before=invalid;
   require(!grasp.projectPath(invalid,{},error)&&invalid==before,"invalid endpoint must reject transactionally");
-  motion::RigidGraspConstraint wrong(m,start,Eigen::Isometry3d::Identity(),Eigen::Isometry3d::Identity(),options);
-  require(!wrong.initialize(error),"wrong tool calibration must reject");
+  auto invalid_tool=lt;invalid_tool.linear().col(0)*=2.;
+  motion::RigidGraspConstraint wrong(m,start,invalid_tool,rt,options);
+  require(!wrong.initialize(error),"a nonrigid tool transform must reject");
   std::cout<<"PASS coupled projection, interpolation, immutable legs and transactional errors\n";
 
   com_interfaces::action::MovePose::Goal goal;require(!goal.keep_grasp_rigid,"default off");
   goal.keep_grasp_rigid=true;goal.arm_id=7;require(com_interfaces::validateRigidGraspGoal(goal,error),error);
-  for(unsigned id:{0,1,5,6}) {
-    goal.arm_id=id;require(com_interfaces::validateRigidGraspGoal(goal,error),"MoveP leader");
-    goal.enable_move_line=true;require(!com_interfaces::validateRigidGraspGoal(goal,error),"leader MoveL");
-    goal.enable_move_line=false;
-  }
-  for(unsigned id:{2,3,4,8}) {goal.arm_id=id;require(!com_interfaces::validateRigidGraspGoal(goal,error),"unsupported part");}
+  for(unsigned id:{0,1,2,3,4,5,6}) {goal.arm_id=id;require(!com_interfaces::validateRigidGraspGoal(goal,error),"unsupported part");}
   goal.arm_id=7;goal.keep_tcp_level=true;require(!com_interfaces::validateRigidGraspGoal(goal,error),"conflicting flag");
   goal.keep_tcp_level=false;goal.control_mode=1;require(!com_interfaces::validateRigidGraspGoal(goal,error),"impedance");
   goal.control_mode=0;goal.synchronization_mode=1;require(!com_interfaces::validateRigidGraspGoal(goal,error),"unsynchronized");

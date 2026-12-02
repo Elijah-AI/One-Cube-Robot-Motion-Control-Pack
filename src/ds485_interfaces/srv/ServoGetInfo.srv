@@ -1,5 +1,6 @@
 # 调试：读取舵机全部常用信息（约 13 次通信）
 uint8 side
+int16 servo_id -1         # 本侧舵机 ID；-1 为本侧第一台
 ---
 bool success
 string message

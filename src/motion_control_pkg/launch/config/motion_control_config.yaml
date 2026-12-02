@@ -1,7 +1,24 @@
 /motion_control_ns/motion_control:
   ros__parameters:
-    gripper_type: jodell
-    ds485_gripper_config: /opt/onecube/motion_control/config/ds485_gripper.yaml
+
+    wbc_static_com_enabled: false
+
+    wbc_dynamic_zmp_enabled: false
+
+    wbc_stationary_horizontal_contact_confirmed: true
+
+    wbc_joint_state_topic: /wbc/joint_states
+
+    wbc_max_state_age_sec: 0.15
+
+    wbc_max_state_skew_sec: 0.06
+
+    wbc_support_inset_m: 0.0
+
+    wbc_steering_uncertainty_margin_enabled: false
+
+    wbc_com_weight: 0.01
+
 
     left_arm_joint_zero: [0, 0, 0, 0, 0, 0, 0]
 
@@ -22,21 +39,14 @@
 
     head_joint_dir: [1, 1]
 
-    # Independent factors on configured acceleration and jerk. Keep speed caps.
-    # Start with 1.0; per-action acceleration_scale/jerk_scale can reduce further.
-    arm_acceleration_scale: 1.0
-    arm_jerk_scale: 1.0
-
     dual_arm_planning_frame: base_link
     tf_lookup_timeout_sec: 0.2
-    # 仅 enable_collision_check=2 时订阅；模式 0/1 不读取外部点云。
-    collision_pointcloud_topic: "/fusion/synced_robot_vision"
 
-    left_arm_tool: suck  #根据机器人实际配置修改
-    left_arm_tool_tf: [0.0, 0.0, 0.159, 0.0, 0.0, 0.0, 1.0]   #米；[x,y,z,qx,qy,qz,qw]，从模型末端/SDK法兰到工具TCP
+    left_arm_tool: none
+    left_arm_tool_tf: [0.1134, 0.0, 0.094, 0.5, -0.5, 0.5, 0.5]
     
-    right_arm_tool: gripper    #根据机器人实际配置修改
-    right_arm_tool_tf: [0.0, 0.0, 0.2205, 0.0, 0.0, 0.0, 1.0]   #米；[x,y,z,qx,qy,qz,qw]，从模型末端/SDK法兰到工具TCP
+    right_arm_tool: ds485_torque
+    right_arm_tool_tf: [0.1175, 0.0, 0.111, -0.5, -0.5, -0.5, 0.5]
 
     # control_mode=1 时，MoveJoints 使用关节阻抗，MovePose 使用笛卡尔阻抗。
     left_joint_impedance_stiffness: [5.0, 5.0, 5.0, 4.0, 3.0, 3.0, 2.0]
@@ -58,11 +68,8 @@
     right_cartesian_impedance_acceleration_ratio: 20
 
     # SDK 顺序：[M, MCP_X, MCP_Y, MCP_Z, I_XX, I_XY, I_XZ, I_YY, I_YZ, I_ZZ]。
-    left_tool_dynamics: [1.7, -0.36326579, -174.45006830, -0.57521107,
-      0.005674265845, 0.000000029998, -0.000035481733,
-      0.001812184129, 0.000014284801, 0.004925221043]
-    right_tool_dynamics: [0.35746, -0.36386, -128.866, -0.79,
-      0.000598, 0.0, 0.0, 0.000177, 0.000016, 0.000602]
+    left_tool_dynamics: [0.6572, 51.354591200836, -0.36263105903834, 28.270415234091, 0.0011031707147536, 1.2227370391387e-05, -0.00090580126145279, 0.0033221915878007, 6.7291366957865e-06, 0.0026378937195816]
+    right_tool_dynamics: [1.15762, 74.020156410584, -0.3662398712708, 35.418265179734, 0.0029934961467744, 3.1279382132324e-05, -0.002304855055619, 0.010630532285097, 1.496946192609e-05, 0.0085876467425941]
 
     # chassis_joint_dir: [-1, 1]
 

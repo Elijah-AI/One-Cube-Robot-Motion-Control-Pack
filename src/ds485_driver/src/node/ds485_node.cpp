@@ -19,7 +19,8 @@ void Ds485Node::Context(Side &s, const std::string &source, double deadline, boo
     {
         cx.interrupted = [&s] { return s.bus.Interrupted(); };
     }
-    s.servo->Transactions().Context(cx);
+    // 同一总线的全部舵机共用这个事务管理器，一次设置对整侧有效。
+    s.transactions->Context(cx);
 }
 
 bool Ds485Node::Feedback(Side &s)
@@ -294,7 +295,8 @@ bool Ds485Node::StopHardware(Side &s, uint8_t mode)
     bool sent = false;
     bool ok = s.servo->WriteReg(DS485_REG_SWITCH, &mode, 1, &sent, &ack);
     // 保护短应答本身也能证明设备收帧。用随后两类读回判断刹停，保护状态不等于刹停失败。
-    if (ok || (sent && (torque_mode_ || (ack & DS485_STATE_PROTECTION_MASK))))
+    // 电机模式整侧由 StopMotors 逐台确认，这里只处理 position 模式的单台舵机。
+    if (ok || (sent && (ack & DS485_STATE_PROTECTION_MASK)))
     {
         ok = s.servo->ReadU8(DS485_REG_SWITCH, &actual) && actual == mode;
     }
@@ -309,10 +311,6 @@ bool Ds485Node::StopHardware(Side &s, uint8_t mode)
                 break;
             }
             bool stationary = !s.sample.moving && s.sample.speed == 0;
-            if (torque_mode_ && mode == DS485_SWITCH_BRAKE)
-            {
-                stationary = stationary && s.sample.pwm == 0;
-            }
             if (mode == DS485_SWITCH_HOLD)
             {
                 stationary = stationary && std::abs(s.sample.position_error / 10.) <= cfg.tolerance_deg;

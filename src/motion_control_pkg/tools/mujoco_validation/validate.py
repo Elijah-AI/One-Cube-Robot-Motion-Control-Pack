@@ -24,7 +24,8 @@ def check_scene(robot, scene, bundle, manifest, output):
     baseline = q.copy()
     baseline[:, arm_indices] = q[0, arm_indices]
     rigid = bundle.get("constraint_mode") == "rigid_grasp"
-    if rigid:
+    legacy_comparison = rigid and "legacy_q" in scene["samples"][0]
+    if legacy_comparison:
         baseline = np.array([s["legacy_q"] for s in scene["samples"]])
     lower = np.array([manifest["limits"][n]["lower"] for n in names])
     upper = np.array([manifest["limits"][n]["upper"] for n in names])
@@ -35,15 +36,21 @@ def check_scene(robot, scene, bundle, manifest, output):
     robot.set_q(q[0])
     signs = [1 if r[2, 2] >= 0 else -1 for _, r in robot.tcp()]
     (lp, lr), (rp, rr) = robot.tcp()
+    initial_height_difference = lp[2] - rp[2]
+    initial_up = np.array([lr[2, :], rr[2, :]])
     initial_relative_position, initial_relative_rotation = lr.T @ (rp-lp), lr.T @ rr
     initial_distance = np.linalg.norm(rp-lp)
     def grasp_errors(tcp):
         (lp, lr), (rp, rr) = tcp
         delta = initial_relative_rotation.T @ lr.T @ rr
         from scipy.spatial.transform import Rotation
-        return np.array([abs(lp[2]-rp[2]), np.linalg.norm(lr.T@(rp-lp)-initial_relative_position),
+        return np.array([abs((lp[2]-rp[2])-initial_height_difference), np.linalg.norm(lr.T@(rp-lp)-initial_relative_position),
                          abs(np.linalg.norm(rp-lp)-initial_distance), Rotation.from_matrix(delta).magnitude()])
+    def inclination_error(tcp):
+        up = np.array([rotation[2, :] for _, rotation in tcp])
+        return np.arctan2(np.linalg.norm(np.cross(initial_up, up), axis=1), (initial_up * up).sum(axis=1)).max()
     midpoint_grasp = np.zeros(4)
+    max_inclination_error = 0.
     rows, fk_position, fk_rotation, midpoint_tilt = [], 0., 0., 0.
     for i, sample in enumerate(q):
         robot.set_q(baseline[i])
@@ -51,6 +58,8 @@ def check_scene(robot, scene, bundle, manifest, output):
         raw_grasp = grasp_errors(robot.tcp())
         robot.set_q(sample)
         tcp = robot.tcp()
+        if rigid:
+            max_inclination_error = max(max_inclination_error, inclination_error(tcp))
         corrected = [tilt(r, sign) for (_, r), sign in zip(tcp, signs)]
         for side, (p, r) in zip(("left", "right"), tcp):
             cpp = np.array(scene["samples"][i][side + "_tcp"]).reshape(4, 4)
@@ -63,6 +72,8 @@ def check_scene(robot, scene, bundle, manifest, output):
             robot.set_q((q[i-1]+sample)/2)
             midpoint_tilt = max(midpoint_tilt, *[tilt(r, sign) for (_, r), sign in zip(robot.tcp(), signs)])
             midpoint_grasp = np.maximum(midpoint_grasp, grasp_errors(robot.tcp()))
+            if rigid:
+                max_inclination_error = max(max_inclination_error, inclination_error(robot.tcp()))
     rows = np.array(rows)
     target_errors = {}
     robot.set_q(q[-1])
@@ -84,28 +95,31 @@ def check_scene(robot, scene, bundle, manifest, output):
                   arm_max_change_rad=float(np.abs(q[:, arm_indices]-q[0, arm_indices]).max()),
                   target_errors=target_errors)
     result["constraint_mode"] = bundle.get("constraint_mode", "tcp_level")
+    result["comparison"] = "Independent TCP leveling" if legacy_comparison else "Arm joints held at start"
+    result["initial_left_minus_right_height_m"] = float(initial_height_difference)
+    if rigid:
+        result["max_grasp_inclination_error_rad"] = float(max_inclination_error)
     result["initial_contact_distance_m"] = float(initial_distance)
-    result["max_grasp_errors"] = dict(zip(("height_gap_m", "relative_position_m", "distance_change_m", "relative_rotation_rad"),
+    result["max_grasp_errors"] = dict(zip(("height_difference_change_m", "relative_position_m", "distance_change_m", "relative_rotation_rad"),
                                          np.maximum(rows[:, 15:19].max(axis=0), midpoint_grasp).tolist()))
-    result["legacy_max_grasp_errors"] = dict(zip(("height_gap_m", "relative_position_m", "distance_change_m", "relative_rotation_rad"),
+    result["comparison_max_grasp_errors"] = dict(zip(("height_difference_change_m", "relative_position_m", "distance_change_m", "relative_rotation_rad"),
                                                 rows[:, 19:23].max(axis=0).tolist()))
     checks = dict(finite=True, urdf_position_limits=position_excess < 1e-8,
                   urdf_velocity_limits=velocity_ratio <= 1.001,
-                  tcp_level=max(rows[:, 5:7].max(), midpoint_tilt) <= bundle["tolerance_rad"],
                   independent_fk=fk_position < 1e-9 and fk_rotation < 1e-9)
+    if not rigid:
+        checks["tcp_level"] = max(rows[:, 5:7].max(), midpoint_tilt) <= bundle["tolerance_rad"]
     if scene["name"] in ("waist_175", "leg_waist_175"):
         checks["waist_0_to_175"] = abs(result["waist_start_deg"]) < 1e-6 and abs(result["waist_end_deg"]-175) < 1e-6
     if scene["name"] in ("leg_bend", "leg_waist_175"):
         checks["leg_motion_preserved"] = .299 <= result["leg_joint_excursion_rad"][0] <= .301
-        checks["baseline_detects_tilt"] = result["uncompensated_max_tilt_rad"] > .15
+        if not rigid:
+            checks["baseline_detects_tilt"] = result["uncompensated_max_tilt_rad"] > .15
         checks["arms_compensate"] = result["arm_max_change_rad"] > .02
-        if rigid:
-            del checks["baseline_detects_tilt"]
-            checks["legacy_breaks_grasp"] = bool(rows[:, 20].max() > .005 or rows[:, 22].max() > .02)
     if rigid:
-        checks["calibrated_suction_faces_down"] = signs == [-1, -1] and max(rows[:, 5:7].max(), midpoint_tilt) <= bundle["grasp_orientation_tolerance_rad"]
+        checks["measured_inclination_preserved"] = max_inclination_error <= bundle["grasp_orientation_tolerance_rad"]
         maximum = np.maximum(rows[:, 15:19].max(axis=0), midpoint_grasp)
-        checks["same_contact_height"] = maximum[0] <= bundle["grasp_position_tolerance_m"]
+        checks["initial_height_difference_preserved"] = maximum[0] <= bundle["grasp_position_tolerance_m"]
         checks["constant_relative_position"] = maximum[1] <= bundle["grasp_position_tolerance_m"]
         checks["constant_distance"] = maximum[2] <= bundle["grasp_position_tolerance_m"]
         checks["constant_relative_orientation"] = maximum[3] <= bundle["grasp_orientation_tolerance_rad"]
@@ -126,7 +140,7 @@ def check_scene(robot, scene, bundle, manifest, output):
     header = ["time_sec", "waist_rad", "leg1_rad", "leg2_rad", "leg3_rad", "left_tilt_rad", "right_tilt_rad",
               "left_baseline_tilt_rad", "right_baseline_tilt_rad", "left_x", "left_y", "left_z", "right_x", "right_y", "right_z"]
     header += [prefix + metric for prefix in ("grasp_", "baseline_")
-               for metric in ("height_gap_m", "relative_position_m", "distance_change_m", "relative_rotation_rad")]
+               for metric in ("height_difference_change_m", "relative_position_m", "distance_change_m", "relative_rotation_rad")]
     with (output / (scene["name"] + ".csv")).open("w", newline="") as f:
         writer = csv.writer(f)
         writer.writerow(header)
@@ -147,8 +161,8 @@ def plot_results(results, output, tolerance):
         ax[0].set(title=result["name"], ylabel="TCP tilt (deg)")
         if result.get("constraint_mode") == "rigid_grasp":
             ax[0].clear()
-            ax[0].plot(t, rows[:, 15:18]*1000, label=["height gap", "relative position", "distance drift"])
-            ax[0].plot(t, rows[:, 20]*1000, "--", label="old level-only relative drift")
+            ax[0].plot(t, rows[:, 15:18]*1000, label=["height difference change", "relative position", "distance drift"])
+            ax[0].plot(t, rows[:, 20]*1000, "--", label=result["comparison"])
             ax[0].set(title=result["name"], ylabel="Grasp error (mm)")
         ax[1].plot(t, np.rad2deg(rows[:, 1:5]), label=["waist", "leg J1", "leg J2", "leg J3"])
         ax[1].set(ylabel="Joint angle (deg)")
@@ -204,15 +218,15 @@ def render_video(robot, bundle, results, output, speed):
                 canvas.paste(Image.fromarray(images[0]), (0, 48))
                 canvas.paste(Image.fromarray(images[1]), (640, 48))
                 draw = ImageDraw.Draw(canvas)
-                draw.text((18, 12), "RIGID TWO-SUCTION BOX GRASP" if rigid else "CURRENT C++ TCP COMPENSATION", font=font, fill=(82, 214, 242))
-                draw.text((660, 12), "LEGACY: keep_tcp_level" if rigid else "REFERENCE: ARMS FROZEN", font=font, fill=(255, 183, 96))
+                draw.text((18, 12), "RIGID TWO-GRIPPER CARRY" if rigid else "CURRENT C++ TCP COMPENSATION", font=font, fill=(82, 214, 242))
+                draw.text((660, 12), result["comparison"], font=font, fill=(255, 183, 96))
                 for y, text in enumerate([
                     f"{result['name']}   t={rows[i, 0]:.2f}s   waist={np.rad2deg(rows[i, 1]):.1f} deg   playback={speed:g}x",
-                    (f"Gap: {rows[i, 15]*1000:.3f} mm  Relative drift: {rows[i, 16]*1000:.3f} mm  |  Old: {rows[i, 19]*1000:.2f} / {rows[i, 20]*1000:.2f} mm" if rigid else
+                    (f"Height difference change: {rows[i, 15]*1000:.3f} mm  Relative drift: {rows[i, 16]*1000:.3f} mm" if rigid else
                      f"TCP tilt L/R: {np.rad2deg(rows[i, 5]):.4f} / {np.rad2deg(rows[i, 6]):.4f} deg     |     frozen: {np.rad2deg(rows[i, 7]):.2f} / {np.rad2deg(rows[i, 8]):.2f} deg"),
-                    ("Suction TCP +Z faces down | Cyan: left cup | Orange: right cup" if rigid else
+                    ("Cyan: left gripper TCP | Orange: right gripper TCP" if rigid else
                      "Fixed-base kinematic validation | Cyan: left TCP plane | Orange: right TCP plane"),
-                    ("Kinematic simulation | Schematic cups and box | No vacuum or load dynamics" if rigid else
+                    ("Kinematic simulation | Relative grasp and initial box inclination" if rigid else
                      "No contact dynamics, collision clearance or physical tracking acceptance"),
                 ]):
                     draw.text((18, 612+25*y), text, font=font, fill=(230, 235, 240))
@@ -263,13 +277,13 @@ def show_viewer(robot, results, speed):
                 robot.data.time = rows[i, 0]
             cols = (7, 8) if state["baseline"] else (5, 6)
             rigid = result.get("constraint_mode") == "rigid_grasp"
-            mode = (("Legacy: keep_tcp_level" if state["baseline"] else "Rigid box grasp") if rigid else
+            mode = ((result["comparison"] if state["baseline"] else "Rigid box grasp") if rigid else
                     ("Arms frozen" if state["baseline"] else "TCP compensation"))
             metric_cols = (19, 20) if state["baseline"] else (15, 16)
             metric = (f"{rows[i, metric_cols[0]]*1000:.3f} / {rows[i, metric_cols[1]]*1000:.3f} mm" if rigid else
                       f"{np.rad2deg(rows[i, cols[0]]):.4f} / {np.rad2deg(rows[i, cols[1]]):.4f} deg")
             viewer.set_texts((mujoco.mjtFont.mjFONT_NORMAL, mujoco.mjtGridPos.mjGRID_TOPLEFT,
-                "Scene\nMode\nTime / waist\n"+("Height / relative drift" if rigid else "Left / right tilt")+"\nControls",
+                "Scene\nMode\nTime / waist\n"+("Height difference change / relative drift" if rigid else "Left / right tilt")+"\nControls",
                 f"{result['name']}\n{mode} (kinematic)\n"
                 f"{rows[i, 0]:.2f}s / {np.rad2deg(rows[i, 1]):.1f} deg\n"
                 f"{metric}\n"

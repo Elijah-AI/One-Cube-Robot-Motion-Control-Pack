@@ -5,9 +5,9 @@
   ros__parameters:
     head_startup_home:
       enabled: true
-      recovery_lower_rad: [-2.92, -0.7]
-      recovery_upper_rad: [2.92, 0.41]
-      velocity_rad_s: 0.1
+      recovery_lower_rad: [-2.88, -0.7]
+      recovery_upper_rad: [2.88, 0.41]
+      velocity_rad_s: 0.04
       acceleration_rad_s2: 0.05
       jerk_rad_s3: 0.1
       feedback_wait_sec: 30.0

@@ -9,6 +9,7 @@ import sys
 def hashes(repo):
     paths = list((repo / "src/motion_control_pkg").rglob("*.cpp"))
     paths += list((repo / "src/motion_control_pkg/include").rglob("*.hpp"))
+    paths += list((repo / "src/motion_control_pkg/src").rglob("*.hpp"))
     paths += list((repo / "src/com_interfaces").rglob("*.action"))
     paths += list((repo / "src/com_interfaces/include").rglob("*.hpp"))
     paths += list((repo / "src/onecube_robot_description/urdf").glob("*.urdf"))

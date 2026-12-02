@@ -1,10 +1,9 @@
 #include "motion_control_pkg/motion/rigid_grasp_constraint.hpp"
-#include <pinocchio/algorithm/frames.hpp>
+#include "dual_tcp_kinematics.hpp"
+#include "motion_control_pkg/motion/cartesian_line_sampling.hpp"
 #include <Eigen/Cholesky>
 #include <algorithm>
 #include <array>
-#include <map>
-#include <mutex>
 #include <cmath>
 
 namespace motion_control_pkg::motion {
@@ -17,106 +16,74 @@ double distance(const Q& a,const Q& b) {
 Eigen::Vector3d logRotation(const Eigen::Matrix3d& r) {
   const Eigen::AngleAxisd aa(r);return aa.angle()*aa.axis();
 }
-double angle(const Eigen::Vector3d& a,const Eigen::Vector3d& b) {
-  return std::atan2(a.cross(b).norm(),a.dot(b));
+double vectorAngle(const Eigen::Vector3d& a, const Eigen::Vector3d& b) {
+  return std::atan2(a.cross(b).norm(), a.dot(b));
 }
-bool isPose(const Eigen::Isometry3d& p) {
-  return p.matrix().allFinite() &&
-    (p.rotation().transpose()*p.rotation()).isApprox(Eigen::Matrix3d::Identity(),1e-8) &&
-    std::abs(p.rotation().determinant()-1)<1e-8;
+Eigen::Isometry3d objectFrame(const Eigen::Isometry3d& left, const Eigen::Isometry3d& right) {
+  Eigen::Isometry3d frame = left;
+  frame.translation() = 0.5 * (left.translation() + right.translation());
+  return frame;
 }
 }
-struct RigidGraspConstraint::Impl {
-  pinocchio::Model model;
-  pinocchio::Data data;
-  std::mutex fk_mutex;
-  Q reference;
-  std::array<Eigen::Isometry3d,2> tools;
-  std::array<pinocchio::FrameIndex,2> frames{};
+RigidGraspObjectPath::RigidGraspObjectPath(const Poses& start_ends, const Poses& goal_ends, const Poses& tools)
+  : start_(objectFrame(start_ends[0] * tools[0], start_ends[1] * tools[1])),
+    goal_(objectFrame(goal_ends[0] * tools[0], goal_ends[1] * tools[1])),
+    object_to_end_{start_.inverse() * start_ends[0], start_.inverse() * start_ends[1]} {}
+
+RigidGraspObjectPath::Poses RigidGraspObjectPath::modelEndsAt(double progress) const {
+  const auto object = interpolateCartesianLine(start_, goal_, progress);
+  return {object * object_to_end_[0], object * object_to_end_[1]};
+}
+bool RigidGraspObjectPath::checkObjectLine(const Poses& tcps, std::string& error) const {
+  const auto deviation = evaluateCartesianLineSample(start_, goal_, objectFrame(tcps[0], tcps[1]));
+  if (deviation.valid && deviation.position_error_m <= .003 && deviation.orientation_error_rad <= .02) return true;
+  error = "rigid object MoveL exceeds 3 mm / 0.02 rad object-frame line tolerance";
+  return false;
+}
+struct RigidGraspConstraint::Impl : DualTcpKinematics {
+  Impl(const pinocchio::Model& m, Q q, const Eigen::Isometry3d& l,
+       const Eigen::Isometry3d& r, RigidGraspOptions o)
+    : DualTcpKinematics(m, std::move(q), {l, r}), options(o) {}
   Eigen::Isometry3d relative=Eigen::Isometry3d::Identity();
   std::array<Eigen::Vector3d,2> local_up;
-  double reference_height_difference{0};
-  std::vector<int> arms;
-  std::map<std::string,int> required;
+  double height_difference{0};
   RigidGraspOptions options;
-  double reach{0};
   bool initialized{false};
-  std::string setup_error;
-  Impl(const pinocchio::Model& m,Q q,const Eigen::Isometry3d& l,const Eigen::Isometry3d& r,RigidGraspOptions o)
-    :model(m),data(model),reference(std::move(q)),tools{l,r},options(o) {
-    if(!model.existFrame("base_link") || model.frames[model.getFrameId("base_link")].parentJoint!=0) {
-      setup_error="rigid grasp requires a fixed base_link";return;
-    }
-    for(int side=0;side<2;++side) {
-      const std::string frame=side==0?"gripper_base_l_link":"gripper_base_r_link";
-      if(!model.existFrame(frame)||!isPose(tools[side])) {setup_error="invalid calibrated suction TCP";return;}
-      frames[side]=model.getFrameId(frame);
-      double length=tools[side].translation().norm()+model.frames[frames[side]].placement.translation().norm();
-      for(auto j=model.frames[frames[side]].parentJoint;j!=0;j=model.parents[j]) {
-        if(model.joints[j].nq()!=1 || model.joints[j].shortname().find("JointModelR")!=0) {
-          setup_error="rigid grasp certificate requires scalar revolute ancestors";return;
-        }
-        required.emplace(model.names[j],model.joints[j].idx_q());
-        length+=model.jointPlacements[j].translation().norm();
-      }
-      reach=std::max(reach,length);
-      for(int j=1;j<=7;++j) {
-        const auto name="Joint"+std::to_string(j)+(side==0?"_L":"_R");
-        if(!model.existJointName(name)) {setup_error="rigid grasp missing joint "+name;return;}
-        arms.push_back(model.joints[model.getJointId(name)].idx_q());
-      }
-    }
-  }
-  bool configuration(const Q& q,std::string& e) const {
-    if(q.size()!=static_cast<std::size_t>(model.nq)) {e="rigid grasp configuration size mismatch";return false;}
-    for(std::size_t j=0;j<q.size();++j) if(!std::isfinite(q[j]) ||
-      q[j]<model.lowerPositionLimit[j]-1e-8 || q[j]>model.upperPositionLimit[j]+1e-8) {
-      e="rigid grasp configuration violates URDF limits";return false;
-    }
-    return true;
-  }
-  std::array<Eigen::Isometry3d,2> poses(const Q& q) {
-    // Completion checks and the measured-state callback share this FK cache.
-    std::lock_guard<std::mutex> lock(fk_mutex);
-    pinocchio::framesForwardKinematics(model,data,Eigen::Map<const Eigen::VectorXd>(q.data(),q.size()));
-    std::array<Eigen::Isometry3d,2> p;
-    for(int i=0;i<2;++i) {
-      p[i].setIdentity();p[i].linear()=data.oMf[frames[i]].rotation();
-      p[i].translation()=data.oMf[frames[i]].translation();p[i]=p[i]*tools[i];
-    }return p;
-  }
   // Dimensionless maximum violation; every component has an explicit unit.
   double errorAt(const std::array<Eigen::Isometry3d,2>& p) const {
     const Eigen::Isometry3d rel=p[0].inverse()*p[1];
     const Eigen::Vector3d up=Eigen::Vector3d::UnitZ();
-    const double height_difference=p[0].translation().z()-p[1].translation().z();
-    const double shared=std::max({(rel.translation()-relative.translation()).norm()/options.position_tolerance_m,
+    const double height=p[0].translation().z()-p[1].translation().z();
+    return std::max({
+      (rel.translation()-relative.translation()).norm()/options.position_tolerance_m,
       logRotation(relative.rotation().transpose()*rel.rotation()).norm()/options.orientation_tolerance_rad,
-      std::abs(height_difference-reference_height_difference)/options.position_tolerance_m,
-      angle(p[0].rotation()*local_up[0],up)/options.orientation_tolerance_rad});
-    if(options.reference==GraspReference::MeasuredStart)
-      return std::max(shared,angle(p[1].rotation()*local_up[1],up)/options.orientation_tolerance_rad);
-    return std::max({shared,angle(p[0].rotation().col(2),-up)/options.orientation_tolerance_rad,
-      angle(p[1].rotation().col(2),-up)/options.orientation_tolerance_rad});
+      std::abs(height-height_difference)/options.position_tolerance_m,
+      vectorAngle(p[0].rotation()*local_up[0],up)/options.orientation_tolerance_rad,
+      vectorAngle(p[1].rotation()*local_up[1],up)/options.orientation_tolerance_rad});
   }
-  const char* requirement() const {
-    return options.reference==GraspReference::MeasuredStart
-      ? "initial relative pose / height difference / tilt"
-      : "relative pose / common height / downward normal";
-  }
-  bool check(const Q& q,std::string& e) {
+  bool evaluate(const Q& q,double& violation,std::string& e) {
     if(!initialized) {e="rigid grasp not initialized";return false;}
     if(!configuration(q,e)) return false;
-    const double v=errorAt(poses(q));
-    if(!std::isfinite(v)||v>1.) {e=std::string("rigid grasp ")+requirement()+" violation, normalized="+std::to_string(v);return false;}
+    violation=errorAt(poses(q));
+    if(!std::isfinite(violation)||violation>1.) {
+      e="rigid grasp initial relative pose / height difference / tilt violation, normalized="+std::to_string(violation);
+      return false;
+    }
     e.clear();return true;
   }
-  Eigen::Matrix<double,9,1> residual(const std::array<Eigen::Isometry3d,2>& p) const {
+  bool check(const Q& q,std::string& e) {
+    double violation;
+    return evaluate(q,violation,e);
+  }
+  Eigen::Matrix<double,9,1> residual(const TcpPair& p) const {
     const Eigen::Isometry3d rel=p[0].inverse()*p[1];
     Eigen::Matrix<double,9,1> e;
     e.head<3>()=rel.translation()-relative.translation();
     e.segment<3>(3)=.2*logRotation(relative.rotation().transpose()*rel.rotation());
-    e.tail<3>()=.2*(p[0].rotation()*local_up[0]-Eigen::Vector3d::UnitZ());return e;
+    // Fixed relative pose and gravity in the left grasp frame determine the
+    // right TCP tilt and signed contact height difference as well.
+    e.tail<3>()=.2*(p[0].rotation()*local_up[0]-Eigen::Vector3d::UnitZ());
+    return e;
   }
   bool project(Q& q,std::string& error) {
     // Jointly solve BOTH arms; the lower-body path is immutable. Differencing
@@ -124,10 +91,9 @@ struct RigidGraspConstraint::Impl {
     for(int iteration=0;iteration<100;++iteration) {
       const auto p=poses(q);
       const auto e=residual(p);
-      // Take a correction at each new leg waypoint for a smooth arm path.
-      // Reserve half the tolerance for interpolation and time parameterization.
-      if(iteration>0 && options.reference==GraspReference::MeasuredStart && errorAt(p)<=.5)
-        return true;
+      // Make at least one correction on a new leg waypoint and leave margin
+      // for interpolation and retiming, including near joint limits.
+      if(iteration>0 && errorAt(p)<=.5) {error.clear();return true;}
       if(e.norm()<1e-9) return check(q,error);
       Eigen::Matrix<double,9,14> jac;
       constexpr double eps=1e-6;
@@ -153,21 +119,25 @@ struct RigidGraspConstraint::Impl {
       }
       if(!accepted) break;
     }
-    if(options.reference==GraspReference::MeasuredStart && check(q,error)) return true;
+    if(check(q,error)) return true;
     error="coupled rigid-grasp projection failed; residual="+std::to_string(residual(poses(q)).norm());return false;
   }
   bool edge(const Q& a,const Q& b,double ea,double eb,unsigned depth,std::size_t& budget,std::string& e) {
     if(++budget>2000000) {e="rigid grasp interpolation certificate budget exceeded";return false;}
-    double rotation=0;for(const auto& n:required) rotation+=std::abs(a[n.second]-b[n.second]);
-    // Conservative revolute-chain Lipschitz bound: TCP position <= reach*dq;
-    // relative position includes rotation of the left coordinate frame.
+    double rotation=0;
+    for(const auto& joint:required) rotation+=std::abs(a[joint.second]-b[joint.second]);
+    // Each TCP translates by at most reach*dq. Their height difference adds
+    // both bounds, and left_T_right also rotates their separation (<=2*reach).
+    // Each gravity direction turns by at most dq, the relative rotation by 2*dq.
     const double bound=std::max(4*reach*rotation/options.position_tolerance_m,
-                               2*rotation/options.orientation_tolerance_rad);
-    if(std::max(ea,eb)+.5*bound<=1) return true;
+                                2*rotation/options.orientation_tolerance_rad);
+    // At fraction t the error is bounded from both ends by ea+t*bound and
+    // eb+(1-t)*bound. Their mean bounds the error everywhere on this edge.
+    if(.5*(ea+eb+bound)<=1) return true;
     if(depth==18) {e="rigid grasp interpolation could not be certified";return false;}
     Q mid=a;for(std::size_t j=0;j<a.size();++j) mid[j]=.5*(a[j]+b[j]);
-    if(!check(mid,e)) return false;
-    const double em=errorAt(poses(mid));
+    double em;
+    if(!evaluate(mid,em,e)) return false;
     return edge(a,mid,ea,em,depth+1,budget,e)&&edge(mid,b,em,eb,depth+1,budget,e);
   }
 };
@@ -185,27 +155,30 @@ bool RigidGraspConstraint::initialize(std::string& e) {
   if(!p.configuration(p.reference,e)) return false;
   const auto start=p.poses(p.reference);
   p.relative=start[0].inverse()*start[1];
+  p.height_difference=start[0].translation().z()-start[1].translation().z();
   for(std::size_t i=0;i<start.size();++i)
     p.local_up[i]=start[i].rotation().transpose()*Eigen::Vector3d::UnitZ();
-  if(p.options.reference==GraspReference::MeasuredStart)
-    p.reference_height_difference=start[0].translation().z()-start[1].translation().z();
-  if(p.relative.translation().norm()<.02) {e="rigid grasp suction points must be distinct (>= 20 mm)";return false;}
   p.initialized=true;
   if(!p.check(p.reference,e)) {p.initialized=false;e="rigid grasp start: "+e;return false;}
   return true;
 }
 bool RigidGraspConstraint::check(const Q& q,std::string& e) {return impl_->check(q,e);}
 bool RigidGraspConstraint::checkTargets(const Eigen::Isometry3d& l,const Eigen::Isometry3d& r,std::string& e) const {
-  if(!impl_->initialized||!isPose(l)||!isPose(r)||impl_->errorAt({l,r})>1) {
-    e=std::string("rigid grasp targets must preserve ")+impl_->requirement();return false;
-  }e.clear();return true;
+  if(!impl_->initialized || !Impl::isPose(l) || !Impl::isPose(r)) {
+    e="rigid grasp requires a valid reference and calibrated TCP targets";return false;
+  }
+  const double violation=impl_->errorAt({l,r});
+  if(!std::isfinite(violation) || violation>1.) {
+    e="rigid grasp targets must preserve the initial relative pose, signed height difference and tilt";return false;
+  }
+  e.clear();return true;
 }
 bool RigidGraspConstraint::validatePath(const Path& path,std::string& e) {
   if(path.empty()) {e="empty rigid-grasp path";return false;}
   double previous=0;std::size_t budget=0;
   for(std::size_t i=0;i<path.size();++i) {
-    if(!check(path[i],e)) {e+=" at sample "+std::to_string(i);return false;}
-    const double error=impl_->errorAt(impl_->poses(path[i]));
+    double error;
+    if(!impl_->evaluate(path[i],error,e)) {e+=" at sample "+std::to_string(i);return false;}
     if(i&&!impl_->edge(path[i-1],path[i],previous,error,0,budget,e)) return false;
     previous=error;
   }e.clear();return true;
@@ -264,15 +237,7 @@ bool RigidGraspConstraint::compensateLegPath(Path& path,std::string& e) {
   path=std::move(result);e.clear();return true;
 }
 bool RigidGraspConstraint::checkMeasured(const std::vector<std::string>& names,const Q& values,std::string& e) {
-  if(names.size()!=values.size()) {e="rigid grasp measured layout mismatch";return false;}
-  std::map<std::string,double> measured;
-  for(std::size_t j=0;j<names.size();++j) if(!std::isfinite(values[j])||!measured.emplace(names[j],values[j]).second) {
-    e="invalid/duplicate rigid grasp feedback";return false;
-  }
-  Q q=impl_->reference;
-  for(const auto& n:impl_->required) {
-    const auto it=measured.find(n.first);if(it==measured.end()) {e="missing rigid grasp feedback "+n.first;return false;}
-    q[n.second]=it->second;
-  }return check(q,e);
+  Q q;
+  return impl_->measuredConfiguration(names, values, q, e) && check(q, e);
 }
 }

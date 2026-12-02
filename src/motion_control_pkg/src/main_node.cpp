@@ -20,6 +20,7 @@
 #include "com_interfaces/leg_body_motion_goal.hpp"
 #include "com_interfaces/tcp_level_goal.hpp"
 #include "com_interfaces/rigid_grasp_goal.hpp"
+#include "com_interfaces/coordination_goal.hpp"
 #include "com_interfaces/precision_arrival_goal.hpp"
 #include "dual_arm_module.hpp"
 #include "ethercat_bus_manager.hpp"
@@ -36,6 +37,7 @@
 #include "motion_control_pkg/kinematics/transform_utils.hpp"
 #include "motion_control_pkg/motion/joint_space_control.hpp"
 #include "motion_control_pkg/sdk/marvin_dual_arm_sdk_adapter.hpp"
+#include "ds485_driver/embedded_torque.h"
 
 
 using namespace miracle;
@@ -44,6 +46,7 @@ class RobotControlNode : public rclcpp::Node {
 public:
     RobotControlNode() : Node("robot_control_node") {}
     ~RobotControlNode() override {
+        if (torque_gripper_) torque_gripper_->shutdown();
         if (motion_safety_) motion_safety_->requestStop("control node shutdown");
         if (head_startup_thread_.joinable()) head_startup_thread_.join();
     }
@@ -156,10 +159,10 @@ public:
             return tool == "gripper" || tool == "suck" || tool == "none";
         };
         if (!is_supported_tool(left_arm_tool_) ||
-            !is_supported_tool(right_arm_tool_))
+            (!is_supported_tool(right_arm_tool_) && right_arm_tool_ != "ds485_torque"))
         {
             throw std::invalid_argument(
-                "left_arm_tool/right_arm_tool must be gripper, suck, or none");
+                "Unsupported end effector (right arm also supports ds485_torque)");
         }
 
         if (planning_frame.empty() ||
@@ -234,25 +237,6 @@ public:
             recovery.enabled, recovery.seeds, miracleAlgo_ptr_->ikRecoveryStats().cpus.size(),
             selected_cpus.str().c_str(), recovery.seed_timeout_s, recovery.request_timeout_s);
 
-        dual_arm_module_->setGripperAdmission([this](unsigned side,
-            const std::function<void()>& dispatch,std::string& error) {
-            std::lock_guard<std::mutex> lock(admission_mutex_);
-            if (motion_control_pkg::execution::shutdownRequested() || maintenance_active_ || teaching_mask_) {
-                error="shutdown, maintenance or teaching in progress";return false;
-            }
-            if (motion_safety_ && motion_safety_->latched()) {
-                error = "motion safety stop is latched";
-                return false;
-            }
-            if (head_startup_policy_.enabled && (!motion_safety_ || !motion_safety_->ready(error))) {
-                if (error.empty()) error="startup safety is not ready";
-                return false;
-            }
-            if (dual_arm_module_->toolActionBusy(side)) {
-                error="ControlGripper Action owns a requested tool";return false;
-            }
-            dispatch();return true;
-        });
         dual_arm_module_->attachMeasuredFeedbackBus(ethercat_bus_manager_ptr_);
         lower_body_module_->set_body_motion_callbacks(
             [arms = dual_arm_module_, head = head_module_](std::string& error) {
@@ -334,6 +318,24 @@ public:
                 else RCLCPP_ERROR(get_logger(),"Head startup home failed: %s",error.c_str());
             });
         }
+        if (right_arm_tool_ == "ds485_torque") {
+            const auto config = declare_parameter<std::string>("ds485_device_config",
+                ament_index_cpp::get_package_share_directory("ds485_driver") + "/config/ds485_driver.yaml");
+            torque_gripper_ = std::make_unique<ds485_driver::EmbeddedTorque>(
+                get_node_base_interface()->get_context(), config, std::array<bool, 2>{false, true},
+                [this](unsigned side, const std::function<void()>& submit, std::string& error) {
+                    std::lock_guard<std::mutex> lock(admission_mutex_);
+                    if (side != 1 || motion_control_pkg::execution::shutdownRequested() ||
+                        maintenance_active_ || teaching_mask_ || !head_startup_finished_) {
+                        error = "right gripper unavailable during startup, shutdown, maintenance or teaching";
+                        return false;
+                    }
+                    if (!motion_safety_->ready(error)) return false;
+                    submit();
+                    return true;
+                });
+            torque_gripper_->start();
+        }
         RCLCPP_INFO(this->get_logger(), "Robot Control Action Server is ready; motion admission follows safety/startup state.");
     }
 
@@ -341,7 +343,7 @@ public:
         std::lock_guard<std::mutex> lock(admission_mutex_);
         motion_control_pkg::execution::requestShutdown();
         if (shutdown_) return;
-        if (dual_arm_module_) dual_arm_module_->stopActiveGripperTorque();
+        if (torque_gripper_) torque_gripper_->requestStop();
         if (motion_safety_) motion_safety_->requestStop("orderly process shutdown");
         const std::size_t axes=(ethercat_attempted_ ? 6U : 0U)+
             ((dual_arm_module_ && dual_arm_module_->shutdownDriverConnected()) ? 14U : 0U);
@@ -374,6 +376,7 @@ public:
             if (head_startup_thread_.joinable()) head_startup_thread_.join();
             // Readers are serialized by the SDK gate; after release they fail
             // closed without touching the vendor handle. PDO joins precede IgH release.
+            if (torque_gripper_) torque_gripper_->shutdown();
             if (dual_arm_module_ && !dual_arm_module_->releaseAfterShutdown(error)) return false;
             return !ethercat_bus_manager_ptr_ || ethercat_bus_manager_ptr_->releaseAfterShutdown(error);
         };
@@ -412,7 +415,7 @@ private:
         if (shutdown_pub_) {std_msgs::msg::String msg;msg.data=status;shutdown_pub_->publish(msg);}
     }
     bool shutdownResourcesIdle() const {
-        return head_startup_finished_ && (!motion_safety_ || motion_safety_->workersIdle()) &&
+        return (!torque_gripper_ || !torque_gripper_->busy(1)) && head_startup_finished_ && (!motion_safety_ || motion_safety_->workersIdle()) &&
             (!whole_body_module_ || whole_body_module_->is_idle()) &&
             (!head_module_ || head_module_->is_idle(ID_HEAD)) &&
             (!lower_body_module_ || lower_body_module_->is_idle(ID_LEG)) &&
@@ -434,6 +437,8 @@ private:
         motion_control_pkg::sdk::ActiveArmConfiguration::kDualArm};
     std::shared_ptr<DualArmModule> dual_arm_module_;
     std::shared_ptr<WholeBodyModule> whole_body_module_;
+    std::unique_ptr<ds485_driver::EmbeddedTorque> torque_gripper_;
+    bool torque_stop_requested_{false};
     std::string left_arm_tool_{"suck"};
     std::string right_arm_tool_{"gripper"};
     rclcpp_action::Server<MovePose>::SharedPtr move_pose_action_server_;
@@ -463,9 +468,9 @@ private:
     };
     void cancelMaintenance(const std::string& reason) {
         std::scoped_lock lock(admission_mutex_, maintenance_stop_mutex_);
+        if (torque_gripper_) torque_gripper_->requestStop();
         ++maintenance_epoch_;
         motion_safety_->requestStop(reason);
-        if (dual_arm_module_) dual_arm_module_->stopActiveGripperTorque();
     }
     bool startMaintenance(std::string& error) {
         std::lock_guard<std::mutex> lock(admission_mutex_);
@@ -732,6 +737,12 @@ private:
         motion_safety_pub_=create_publisher<std_msgs::msg::String>("/Control/motion_safety",rclcpp::QoS(1).transient_local());
         motion_safety_timer_=create_wall_timer(std::chrono::milliseconds(100),[this]{
             std::string error;
+            if (torque_gripper_ && motion_safety_->latched() && torque_gripper_->busy(1) &&
+                !torque_stop_requested_) {
+                torque_gripper_->requestStop();
+                torque_stop_requested_ = true;
+            }
+            if (!motion_safety_->latched()) torque_stop_requested_ = false;
             const auto mask=teaching_mask_.load();
             if(mask && !maintenance_active_ && !motion_control_pkg::execution::shutdownRequested() &&
                 !motion_safety_->ready(error) && !teaching_stop_issued_.exchange(true)) {
@@ -757,7 +768,8 @@ private:
                 // Resource reservations precede worker startup. Include workers
                 // that have been accepted but have not entered MotionSafetyScope
                 // yet (and head/leg workers that are still planning).
-                if (!whole_body_module_->is_idle() || !head_module_->is_idle(ID_HEAD) ||
+                if ((torque_gripper_ && torque_gripper_->busy(1)) ||
+                    !whole_body_module_->is_idle() || !head_module_->is_idle(ID_HEAD) ||
                     !lower_body_module_->is_idle(ID_LEG) || !dual_arm_module_->is_idle(ID_LEFT_ARM) ||
                     !dual_arm_module_->is_idle(ID_RIGHT_ARM)) {
                     response->success=false;
@@ -841,7 +853,8 @@ private:
             RCLCPP_WARN(get_logger(), "%s", constraint_error.c_str());
             return rclcpp_action::GoalResponse::REJECT;
         }
-        if (!com_interfaces::validateRigidGraspGoal(*goal,constraint_error)) {
+        if (!com_interfaces::validateRigidGraspGoal(*goal,constraint_error) ||
+            !com_interfaces::validateCoordinationGoal(*goal, constraint_error)) {
             RCLCPP_WARN(get_logger(), "%s", constraint_error.c_str());
             return rclcpp_action::GoalResponse::REJECT;
         }
@@ -851,9 +864,8 @@ private:
             return rclcpp_action::GoalResponse::REJECT;
         }
         if (!goal->via_poses.empty()) {
-            if ((goal->arm_id > ARM_RIGHT && !com_interfaces::isRigidGraspLeaderGoal(*goal)) ||
-                goal->enable_move_line || goal->via_poses.size() > 64) {
-                RCLCPP_WARN(this->get_logger(), "via_poses requires single-arm or rigid leader MoveP, at most 64 poses");
+            if (goal->arm_id > ARM_RIGHT || goal->enable_move_line || goal->via_poses.size() > 64) {
+                RCLCPP_WARN(this->get_logger(), "via_poses supports single-arm MoveP only, at most 64 poses");
                 return rclcpp_action::GoalResponse::REJECT;
             }
             for (const auto& via : goal->via_poses) {
@@ -962,18 +974,18 @@ private:
             }
             const auto speed = motion_control_pkg::motion::validateSpeedScale(
                 static_cast<double>(goal->speed));
-            const auto left_pose =
-                motion_control_pkg::kinematics::validateAndNormalizePoseStamped(
-                goal->left_target_pose);
-            const auto right_pose =
-                motion_control_pkg::kinematics::validateAndNormalizePoseStamped(
-                goal->right_target_pose);
-            if (!speed.valid || !left_pose.success || !right_pose.success) {
-                const std::string error = !speed.valid ? speed.error_message :
-                    (!left_pose.success ? left_pose.error_message :
-                    right_pose.error_message);
-                RCLCPP_WARN(this->get_logger(), "%s", error.c_str());
+            if (!speed.valid) {
+                RCLCPP_WARN(this->get_logger(), "%s", speed.error_message.c_str());
                 return rclcpp_action::GoalResponse::REJECT;
+            }
+            for (bool left : {true, false}) {
+                if (!com_interfaces::hasTcpTarget(*goal, left)) continue;
+                const auto pose = motion_control_pkg::kinematics::validateAndNormalizePoseStamped(
+                    left ? goal->left_target_pose : goal->right_target_pose);
+                if (!pose.success) {
+                    RCLCPP_WARN(this->get_logger(), "%s", pose.error_message.c_str());
+                    return rclcpp_action::GoalResponse::REJECT;
+                }
             }
             if (goal->use_force_control || !goal->hand_action_type.empty()) {
                 RCLCPP_WARN(
@@ -1007,16 +1019,16 @@ private:
         }
 
         // 【路由检查】：根据指令中的参数，检查对应模块是否繁忙
-        if (com_interfaces::isRigidGraspLeaderGoal(*goal) || goal->arm_id == WHOLE_BODY_LEFT ||
+        if (goal->arm_id == WHOLE_BODY_LEFT ||
             goal->arm_id == WHOLE_BODY_RIGHT ||
             goal->arm_id == WHOLE_BODY_BOTH) {
             if (goal->timeout_ms <= 0 || !whole_body_module_->is_idle()) {
                 RCLCPP_WARN(this->get_logger(), "Whole-body module is busy or timeout is invalid");
                 return rclcpp_action::GoalResponse::REJECT;
             }
-            const bool needs_left = goal->keep_grasp_rigid || goal->arm_id == WHOLE_BODY_LEFT ||
+            const bool needs_left = goal->arm_id == WHOLE_BODY_LEFT ||
                 goal->arm_id == WHOLE_BODY_BOTH;
-            const bool needs_right = goal->keep_grasp_rigid || goal->arm_id == WHOLE_BODY_RIGHT ||
+            const bool needs_right = goal->arm_id == WHOLE_BODY_RIGHT ||
                 goal->arm_id == WHOLE_BODY_BOTH;
             if (miracleAlgo_ptr_->staticBalance() &&
                 (!head_module_->is_idle(ID_HEAD) || !dual_arm_module_->is_idle(ID_LEFT_ARM) ||
@@ -1046,9 +1058,11 @@ private:
         }
         else if (goal->arm_id == ARM_BOTH) {
             if (!dual_arm_module_->is_idle(ID_LEFT_ARM) ||
-                !dual_arm_module_->is_idle(ID_RIGHT_ARM))
+                !dual_arm_module_->is_idle(ID_RIGHT_ARM) ||
+                (goal->coordination_mode != MovePose::Goal::COORDINATION_INDEPENDENT &&
+                 !lower_body_module_->is_idle(ID_LEG)))
             {
-                RCLCPP_WARN(this->get_logger(), "Dual arms are busy!");
+                RCLCPP_WARN(this->get_logger(), "Requested dual-arm MovePose resources are busy");
                 return rclcpp_action::GoalResponse::REJECT;
             }
         }
@@ -1086,7 +1100,7 @@ private:
         const auto goal = goal_handle->get_goal();
 
         // 全身模式由协调模块统一规划，再把轨迹分发给手臂和腿部。
-        if (com_interfaces::isRigidGraspLeaderGoal(*goal) || goal->arm_id == WHOLE_BODY_LEFT ||
+        if (goal->arm_id == WHOLE_BODY_LEFT ||
             goal->arm_id == WHOLE_BODY_RIGHT ||
             goal->arm_id == WHOLE_BODY_BOTH) {
             whole_body_module_->start_execution_move_pose(goal_handle);
@@ -1124,7 +1138,8 @@ private:
                 goal->right_target_pose.header.frame_id.c_str());
             dual_arm_module_->start_execution_move_dual_arm_pose(
                 goal_handle, goal->left_target_pose, goal->right_target_pose,
-                request_started_at);
+                request_started_at, goal->coordination_mode == MovePose::Goal::COORDINATION_INDEPENDENT ?
+                    nullptr : lower_body_module_);
         }
         else if (goal->arm_id == LEG) {
             RCLCPP_INFO(this->get_logger(), "Dispatching task to leg.");
@@ -1419,12 +1434,6 @@ private:
             return rclcpp_action::GoalResponse::REJECT;
         }
 
-        std::string ds485_error;
-        if (!dual_arm_module_->validGripperGoal(*goal,ds485_error)) {
-            RCLCPP_WARN(get_logger(),"Rejecting ControlGripper: %s",ds485_error.c_str());
-            return rclcpp_action::GoalResponse::REJECT;
-        }
-
         const bool needs_left =
             goal->gripper_id == ControlGripper::Goal::GRIPPER_LEFT ||
             goal->gripper_id == ControlGripper::Goal::GRIPPER_BOTH;
@@ -1457,9 +1466,6 @@ private:
         const std::shared_ptr<GoalHandleControlGripper> goal_handle)
     {
         (void)goal_handle;
-        if (dual_arm_module_ && dual_arm_module_->uses_ds485_gripper()) {
-            return rclcpp_action::CancelResponse::ACCEPT;
-        }
         RCLCPP_WARN(
             this->get_logger(),
             "Rejecting ControlGripper cancel request because a validated "

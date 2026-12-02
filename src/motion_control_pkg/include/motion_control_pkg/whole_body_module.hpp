@@ -23,6 +23,7 @@
 #include "motion_control_pkg/execution/execution_control.hpp"
 #include "motion_control_pkg/wbc/trajectory.hpp"
 #include "motion_control_pkg/execution/whole_body_backend.hpp"
+#include "motion_control_pkg/motion/leader_follower_plan.hpp"
 
 class WholeBodyModule
 {
@@ -62,8 +63,8 @@ private:
     double balance_age_{.15}, balance_skew_{.06};
     template<class Action> void start_execution(std::shared_ptr<rclcpp_action::ServerGoalHandle<Action>> goal_handle);
     template<class Action> void execution_loop(std::shared_ptr<rclcpp_action::ServerGoalHandle<Action>> goal_handle);
-    bool read_rigid_start_state(std::vector<double>& q, std::string& error, bool hold_head,
-                                const std::vector<double>* expected_start=nullptr) const;
+    bool read_stationary_body_state(std::vector<double>& q,std::string& error,
+                                    const std::vector<double>* expected_start=nullptr) const;
 
     bool normalize_target(
         const geometry_msgs::msg::PoseStamped& input,
@@ -85,7 +86,8 @@ public:
         std::string& error_message,
         std::optional<Eigen::Isometry3d>& left_target_tcp,
         std::optional<Eigen::Isometry3d>& right_target_tcp,
-        motion_control_pkg::wbc::ReferenceResult* reference = nullptr) const;
+        motion_control_pkg::wbc::ReferenceResult* reference = nullptr,
+        std::unique_ptr<motion_control_pkg::motion::LeaderFollowerPlan>* execution_plan = nullptr) const;
 
 private:
     rclcpp::Node::WeakPtr node_;

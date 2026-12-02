@@ -18,6 +18,17 @@ def main():
         robot = Robot(model, bundle, manifest)
         result, *_ = check_scene(robot, scene, bundle, manifest, output)
         assert result["passed"], "positive control failed"
+        if bundle.get("constraint_mode") == "rigid_grasp":
+            # A shared leg pitch rotates both TCPs together. The grasp remains
+            # rigid, yet the crate has changed inclination relative to the base.
+            tilted = copy.deepcopy(scene)
+            sample = tilted["samples"][len(tilted["samples"]) // 2]
+            sample["q"][bundle["joint_names"].index("leg_joint1")] += .08
+            result, *_ = check_scene(robot, tilted, bundle, manifest, output)
+            checks = result["checks"]
+            assert checks["constant_relative_position"] and checks["constant_relative_orientation"]
+            assert not checks["measured_inclination_preserved"]
+            print("PASS rejects common pitch with intact relative grasp")
         arm = bundle["joint_names"].index("Joint1_L")
         bad = copy.deepcopy(scene)
         bad["samples"][len(bad["samples"])//2]["q"][arm] = manifest["limits"]["Joint1_L"]["upper"] + .1

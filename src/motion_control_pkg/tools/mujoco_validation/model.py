@@ -119,17 +119,8 @@ def compile_model(bundle, output):
         body = ET.SubElement(bodies[link], "body", name=side + "_tcp_frame",
                              pos=fmt(tool[:3, 3]), quat=fmt(q))
         if bundle.get("constraint_mode") == "rigid_grasp":
-            # Schematic vacuum cup: its contact point is exactly the calibrated
-            # TCP, with the stem opposite the +Z suction direction. These are
-            # display-only shapes, not measured tooling or contact constraints.
-            ET.SubElement(body, "site", name=side + "_tcp", type="cylinder",
-                          size=".036 .001", rgba=color)
-            ET.SubElement(body, "geom", type="cylinder", fromto="0 0 -.075 0 0 -.025",
-                          size=".010", rgba=".25 .28 .32 1", contype="0", conaffinity="0")
-            for radius, z in ((.016, -.025), (.023, -.017), (.030, -.010)):
-                ET.SubElement(body, "geom", type="cylinder", pos=fmt([0, 0, z]),
-                              size=fmt([radius, .004]), rgba=color,
-                              contype="0", conaffinity="0")
+            # The URDF supplies the gripper geometry. Mark its calibrated contact frame.
+            ET.SubElement(body, "site", name=side + "_tcp", type="sphere", size=".012", rgba=color)
         else:
             ET.SubElement(body, "site", name=side + "_tcp", type="box", size=".11 .07 .004", rgba=color)
             ET.SubElement(body, "site", type="cylinder", fromto="0 0 0 0 0 .12", size=".004", rgba=color)
@@ -175,8 +166,9 @@ class Robot:
         if bundle.get("constraint_mode") == "rigid_grasp":
             self.set_q(bundle["scenarios"][0]["samples"][0]["q"])
             (lp, lr), (rp, _) = self.tcp()
-            center = (lp+rp)/2 - np.array([0, 0, .12])
-            self.box_anchor = (lr.T @ (center-lp), lr.T)
+            center = (lp + rp) / 2
+            # Same illustrative load frame as rigid MoveL: midpoint and left TCP axes.
+            self.box_anchor = lr.T @ (center-lp)
             self.box_mocap = int(model.body_mocapid[model.body("carried_box").id])
 
     def set_q(self, q):
@@ -188,9 +180,8 @@ class Robot:
         mujoco.mj_forward(self.model, self.data)
         if self.box_anchor is not None:
             p, r = self.tcp()[0]
-            offset, rotation = self.box_anchor
-            self.data.mocap_pos[self.box_mocap] = p + r @ offset
-            self.data.mocap_quat[self.box_mocap] = Rotation.from_matrix(r @ rotation).as_quat()[[3, 0, 1, 2]]
+            self.data.mocap_pos[self.box_mocap] = p + r @ self.box_anchor
+            self.data.mocap_quat[self.box_mocap] = Rotation.from_matrix(r).as_quat()[[3, 0, 1, 2]]
             mujoco.mj_forward(self.model, self.data)
 
     def tcp(self):

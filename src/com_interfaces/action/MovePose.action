@@ -28,18 +28,17 @@ uint8 control_mode
 bool keep_tcp_level false
 float64 tcp_level_tolerance_rad 0.02 
 
-# Rigid grasp uses calibrated tool TCPs and holds the measured initial left_T_right.
-# MoveP 0/1 (arms only), 5/6 (WBC): target_pose is the left/right leader's TCP goal.
-# Both arms move synchronously. The follower target is derived from the initial grasp.
-# Leader MoveP preserves the initial tilt and signed height difference; translation and yaw are free.
-# WBC BOTH (7) uses two explicit goals with common height and both suction +Z axes down.
-# Requires synchronized position control. Mutually exclusive with keep_tcp_level.
+# Rigid grasp with both calibrated tool TCPs, WHOLE_BODY_BOTH only.
+# Preserve measured initial left_T_right and load tilt relative to base Z.
+# Common translation and yaw preserve the initial TCP height difference.
+# Supply both compatible TCPs using synchronized position control,
+# keep_tcp_level=false and coordination_mode=COORDINATION_INDEPENDENT.
 bool keep_grasp_rigid false
 float64 grasp_position_tolerance_m 0.001
 float64 grasp_orientation_tolerance_rad 0.005
 
 # ARM_LEFT/ARM_RIGHT 使用 target_pose/bound_size。
-# Optional continuous MoveP via TCP poses of the selected arm or rigid-grasp leader.
+# Optional continuous MoveP via TCP poses; single arm only, no intermediate stops.
 # Empty preserves the existing one-target action. Each via pose supplies its frame.
 geometry_msgs/PoseStamped[] via_poses
 geometry_msgs/PoseStamped target_pose    # 目标 6D 位姿，位置单位：米
@@ -76,6 +75,14 @@ bool whole_body_waist_only false
 # false: ordinary 0.02 rad / 100 ms settling; true: configured leg_precision.
 # Does not change arm/TCP tolerances, trajectory geometry or tracking protection.
 bool precision_arrival false
+# Synchronized ARM_BOTH / WHOLE_BODY_BOTH MoveP in position control.
+# Supply the leader's left_target_pose or right_target_pose. An omitted follower
+# preserves the measured leader_T_follower. With both TCP goals, the relative
+# translation and orientation interpolate in the moving leader TCP frame.
+uint8 COORDINATION_INDEPENDENT=0
+uint8 COORDINATION_LEFT_LEADER=1
+uint8 COORDINATION_RIGHT_LEADER=2
+uint8 coordination_mode 0
 ---
 bool success
 string error_message

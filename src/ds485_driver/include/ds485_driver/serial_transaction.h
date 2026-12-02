@@ -62,16 +62,30 @@ class SerialTransactionManager
     {
         return stats_;
     }
+    // 同一总线挂多台从站时置位。此时停止流程只允许广播帧或隔离来源的同一台抢占隔离，
+    // 避免本次请求的应答与另一台的迟到包同时占线。
+    void SharedBus(bool shared)
+    {
+        shared_bus_ = shared;
+    }
     Response Exchange(uint8_t id, uint8_t cmd, uint8_t address, const uint8_t *data, int length,
         int expected, bool expects_ack);
 
+    // 0x83/0x04/0x84 无应答帧之后的最短静默，留给各台处理同步帧；实际取 max(此值, gap_ms)。
+    static constexpr int kNoReplySettleMs = 5;
+
   private:
     bool Interrupted() const;
+    bool Preempts(uint8_t id) const;
     Rs485Port *port_;
     int gap_ms_ = 10, timeout_ms_ = 300, retries_ = 0;
-    bool hex_ = false;
+    bool hex_ = false, shared_bus_ = false;
     // 只有总线工作线程维护。事务结果未知时设置隔离截止时刻，稳定排空后才允许下一笔普通事务。
     double quiet_until_ = 0;
+    // 设置隔离的那笔事务的目标 ID；0xFF 表示来源不明（例如无应答帧后收到了字节）。
+    uint8_t quiet_owner_ = 0xFF;
+    // 当前隔离来自无应答帧。此期间收到字节说明有设备不按协议回包，记录一次警告。
+    bool settling_ = false;
     TransactionContext context_;
     FrameParser parser_;
     BusStatistics stats_;

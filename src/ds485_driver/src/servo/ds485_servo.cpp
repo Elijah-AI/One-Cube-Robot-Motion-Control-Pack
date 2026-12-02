@@ -26,7 +26,8 @@ static bool Is_Probe_Reg(uint8_t addr)
            addr == DS485_REG_SPEED_LIMIT;
 }
 
-Ds485Servo::Ds485Servo(Rs485Port *port, uint8_t id) : transactions_(port)
+Ds485Servo::Ds485Servo(Rs485Port *port, uint8_t id, SerialTransactionManager *shared)
+    : own_transactions_(port), transactions_(shared ? shared : &own_transactions_)
 {
     port_ = port;
     id_ = id;
@@ -40,7 +41,7 @@ Ds485Servo::Ds485Servo(Rs485Port *port, uint8_t id) : transactions_(port)
 
 void Ds485Servo::SetTiming(int gap_ms, int timeout_ms)
 {
-    transactions_.Timing(std::max(0, gap_ms), std::max(2, timeout_ms));
+    transactions_->Timing(std::max(0, gap_ms), std::max(2, timeout_ms));
 }
 
 void Ds485Servo::SetError(const std::string &text)
@@ -59,7 +60,7 @@ bool Ds485Servo::ReadReg(uint8_t addr, uint8_t *data, int expect_len,
         *got_len = 0;
     }
     auto response =
-        transactions_.Exchange(id_, DS485_CMD_READ, addr, request, request_len, expect_len, true);
+        transactions_->Exchange(id_, DS485_CMD_READ, addr, request, request_len, expect_len, true);
     last_tx_ = response.tx;
     last_rx_ = response.rx;
     if (!response.ok)
@@ -105,7 +106,7 @@ bool Ds485Servo::WriteReg(uint8_t addr, const uint8_t *data, int len, bool *sent
     {
         return false;
     }
-    auto response = transactions_.Exchange(id_, DS485_CMD_WRITE, addr, data, len, 0, write_ack_);
+    auto response = transactions_->Exchange(id_, DS485_CMD_WRITE, addr, data, len, 0, write_ack_);
     last_tx_ = response.tx;
     last_rx_ = response.rx;
     if (sent)
