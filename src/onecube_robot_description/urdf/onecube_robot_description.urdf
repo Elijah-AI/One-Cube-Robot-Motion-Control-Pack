@@ -592,7 +592,7 @@
     <parent link="arm-r-base_link" />
     <child link="Link1_R" />
     <axis xyz="0 0 1" />
-    <limit lower="-2.9670597283903604" upper="2.9670597283903604" effort="108" velocity="3.1416" />
+    <limit lower="-2.9408797896104453" upper="2.9408797896104453" effort="108" velocity="3.1416" />
   </joint>
   <link name="Link2_R">
     <inertial>
@@ -621,7 +621,7 @@
     <parent link="Link1_R" />
     <child link="Link2_R" />
     <axis xyz="0 0 1" />
-    <limit lower="-2.0944" upper="2.0944" effort="108" velocity="3.1416" />
+    <limit lower="-2.0682151636132806" upper="2.0682151636132806" effort="108" velocity="3.1416" />
   </joint>
   <link name="Link3_R">
     <inertial>
@@ -650,7 +650,7 @@
     <parent link="Link2_R" />
     <child link="Link3_R" />
     <axis xyz="0 0 1" />
-    <limit lower="-2.9670597283903604" upper="2.9670597283903604" effort="66" velocity="3.1416" />
+    <limit lower="-2.9408797896104453" upper="2.9408797896104453" effort="66" velocity="3.1416" />
   </joint>
   <link name="Link4_R">
     <inertial>
@@ -679,7 +679,7 @@
     <parent link="Link3_R" />
     <child link="Link4_R" />
     <axis xyz="0 0 1" />
-    <limit lower="-2.5307" upper="1.0472" effort="66" velocity="3.1416" />
+    <limit lower="-2.504547476611863" upper="1.0210176124166828" effort="66" velocity="3.1416" />
   </joint>
   <link name="Link5_R">
     <inertial>
@@ -708,7 +708,7 @@
     <parent link="Link4_R" />
     <child link="Link5_R" />
     <axis xyz="0 0 1" />
-    <limit lower="-2.9670597283903604" upper="2.9670597283903604" effort="18" velocity="3.1416" />
+    <limit lower="-2.9408797896104453" upper="2.9408797896104453" effort="18" velocity="3.1416" />
   </joint>
   <link name="Link6_R">
     <inertial>
@@ -737,7 +737,7 @@
     <parent link="Link5_R" />
     <child link="Link6_R" />
     <axis xyz="0 0 1" />
-    <limit lower="-1.0472" upper="1.0472" effort="18" velocity="3.1416" />
+    <limit lower="-1.0210176124166828" upper="1.0210176124166828" effort="18" velocity="3.1416" />
   </joint>
   <link name="Link7_R">
     <inertial>
@@ -766,7 +766,7 @@
     <parent link="Link6_R" />
     <child link="Link7_R" />
     <axis xyz="0 0 1" />
-    <limit lower="-1.5708" upper="1.5708" effort="18" velocity="3.1416" />
+    <limit lower="-1.5446163880149817" upper="1.5446163880149817" effort="18" velocity="3.1416" />
   </joint>
   <link name="baojia_base_r_link">
     <inertial>
@@ -864,7 +864,7 @@
     <parent link="arm-l-base_link" />
     <child link="Link1_L" />
     <axis xyz="0 0 1" />
-    <limit lower="-2.9670597283903604" upper="2.9670597283903604" effort="108" velocity="3.1416" />
+    <limit lower="-2.9408797896104453" upper="2.9408797896104453" effort="108" velocity="3.1416" />
   </joint>
   <link name="Link2_L">
     <inertial>
@@ -893,7 +893,7 @@
     <parent link="Link1_L" />
     <child link="Link2_L" />
     <axis xyz="0 0 1" />
-    <limit lower="-2.0944" upper="2.0944" effort="108" velocity="3.1416" />
+    <limit lower="-2.0682151636132806" upper="2.0682151636132806" effort="108" velocity="3.1416" />
   </joint>
   <link name="Link3_L">
     <inertial>
@@ -922,7 +922,7 @@
     <parent link="Link2_L" />
     <child link="Link3_L" />
     <axis xyz="0 0 1" />
-    <limit lower="-2.9670597283903604" upper="2.9670597283903604" effort="66" velocity="3.1416" />
+    <limit lower="-2.9408797896104453" upper="2.9408797896104453" effort="66" velocity="3.1416" />
   </joint>
   <link name="Link4_L">
     <inertial>
@@ -951,7 +951,7 @@
     <parent link="Link3_L" />
     <child link="Link4_L" />
     <axis xyz="0 0 1" />
-    <limit lower="-2.5307" upper="1.0472" effort="66" velocity="3.1416" />
+    <limit lower="-2.504547476611863" upper="1.0210176124166828" effort="66" velocity="3.1416" />
   </joint>
   <link name="Link5_L">
     <inertial>
@@ -980,7 +980,7 @@
     <parent link="Link4_L" />
     <child link="Link5_L" />
     <axis xyz="0 0 1" />
-    <limit lower="-2.9670597283903604" upper="2.9670597283903604" effort="18" velocity="3.1416" />
+    <limit lower="-2.9408797896104453" upper="2.9408797896104453" effort="18" velocity="3.1416" />
   </joint>
   <link name="Link6_L">
     <inertial>
@@ -1009,7 +1009,7 @@
     <parent link="Link5_L" />
     <child link="Link6_L" />
     <axis xyz="0 0 1" />
-    <limit lower="-1.0472" upper="1.0472" effort="18" velocity="3.1416" />
+    <limit lower="-1.0210176124166828" upper="1.0210176124166828" effort="18" velocity="3.1416" />
   </joint>
   <link name="Link7_L">
     <inertial>
@@ -1038,7 +1038,7 @@
     <parent link="Link6_L" />
     <child link="Link7_L" />
     <axis xyz="0 0 1" />
-    <limit lower="-1.5708" upper="1.5708" effort="18" velocity="3.1416" />
+    <limit lower="-1.5446163880149817" upper="1.5446163880149817" effort="18" velocity="3.1416" />
   </joint>
   <link name="baojia_base_l_link">
     <inertial>
