@@ -1161,8 +1161,8 @@
     <axis
       xyz="0 0 1" />
     <limit
-      lower="-2.967"
-      upper="2.967"
+      lower="-2.9408797896104453"
+      upper="2.9408797896104453"
       effort="108"
       velocity="3.1416" />
   </joint>
@@ -1219,8 +1219,8 @@
     <axis
       xyz="0 0 1" />
     <limit
-      lower="-2.0944"
-      upper="2.0944"
+      lower="-2.0682151636132806"
+      upper="2.0682151636132806"
       effort="108"
       velocity="3.1416" />
   </joint>
@@ -1277,8 +1277,8 @@
     <axis
       xyz="0 0 1" />
     <limit
-      lower="-2.967"
-      upper="2.967"
+      lower="-2.9408797896104453"
+      upper="2.9408797896104453"
       effort="66"
       velocity="3.1416" />
   </joint>
@@ -1335,8 +1335,8 @@
     <axis
       xyz="0 0 1" />
     <limit
-      lower="-2.5307"
-      upper="1.0472"
+      lower="-2.504547476611863"
+      upper="1.0210176124166828"
       effort="66"
       velocity="3.1416" />
   </joint>
@@ -1393,8 +1393,8 @@
     <axis
       xyz="0 0 1" />
     <limit
-      lower="-2.967"
-      upper="2.967"
+      lower="-2.9408797896104453"
+      upper="2.9408797896104453"
       effort="18"
       velocity="3.1416" />
   </joint>
@@ -1451,8 +1451,8 @@
     <axis
       xyz="0 0 1" />
     <limit
-      lower="-1.0472"
-      upper="1.0472"
+      lower="-1.0210176124166828"
+      upper="1.0210176124166828"
       effort="18"
       velocity="3.1416" />
   </joint>
@@ -1509,8 +1509,8 @@
     <axis
       xyz="0 0 1" />
     <limit
-      lower="-1.5708"
-      upper="1.5708"
+      lower="-1.5446163880149817"
+      upper="1.5446163880149817"
       effort="18"
       velocity="3.1416" />
   </joint>
@@ -1797,8 +1797,8 @@
     <axis
       xyz="0 0 1" />
     <limit
-      lower="-2.967"
-      upper="2.967"
+      lower="-2.9408797896104453"
+      upper="2.9408797896104453"
       effort="108"
       velocity="3.1416" />
   </joint>
@@ -1855,8 +1855,8 @@
     <axis
       xyz="0 0 1" />
     <limit
-      lower="-2.0944"
-      upper="2.0944"
+      lower="-2.0682151636132806"
+      upper="2.0682151636132806"
       effort="108"
       velocity="3.1416" />
   </joint>
@@ -1913,8 +1913,8 @@
     <axis
       xyz="0 0 1" />
     <limit
-      lower="-2.967"
-      upper="2.967"
+      lower="-2.9408797896104453"
+      upper="2.9408797896104453"
       effort="66"
       velocity="3.1416" />
   </joint>
@@ -1971,8 +1971,8 @@
     <axis
       xyz="0 0 1" />
     <limit
-      lower="-2.5307"
-      upper="1.0472"
+      lower="-2.504547476611863"
+      upper="1.0210176124166828"
       effort="66"
       velocity="3.1416" />
   </joint>
@@ -2029,8 +2029,8 @@
     <axis
       xyz="0 0 1" />
     <limit
-      lower="-2.967"
-      upper="2.967"
+      lower="-2.9408797896104453"
+      upper="2.9408797896104453"
       effort="18"
       velocity="3.1416" />
   </joint>
@@ -2087,8 +2087,8 @@
     <axis
       xyz="0 0 1" />
     <limit
-      lower="-1.0472"
-      upper="1.0472"
+      lower="-1.0210176124166828"
+      upper="1.0210176124166828"
       effort="18"
       velocity="3.1416" />
   </joint>
@@ -2145,8 +2145,8 @@
     <axis
       xyz="0 0 1" />
     <limit
-      lower="-1.5708"
-      upper="1.5708"
+      lower="-1.5446163880149817"
+      upper="1.5446163880149817"
       effort="18"
       velocity="3.1416" />
   </joint>
