@@ -1,4 +1,5 @@
 #include "motion_control_pkg/execution/latest_progress.hpp"
+#include "motion_control_pkg/execution/enable_stationary_velocity.hpp"
 #include "motion_control_pkg/execution/precision_parameters.hpp"
 #include "motion_control_pkg/motion/scoped_collision_scene.hpp"
 #include "motion_control_pkg/motion/tcp_level_plan.hpp"
@@ -385,9 +386,15 @@ bool WholeBodyModule::check_balance_feedback(const std::vector<double>& start, b
         const auto node = node_.lock();
         if (!node) {error = "WBC node unavailable"; return false;}
         const auto state = balance_state_->snapshotNow([&]{return node->now().seconds();}, balance_age_, balance_skew_);
-        if (!state.velocity_valid || std::any_of(state.velocities.begin(),state.velocities.end(),
-            [](double v){return !std::isfinite(v) || std::abs(v)>.01;})) {
-            error = "dynamic WBC requires resting joints before dispatch"; return false;
+        if (!state.velocity_valid || state.names.size() != state.velocities.size()) {
+            error = "dynamic WBC requires complete joint velocities before dispatch"; return false;
+        }
+        for (std::size_t i = 0; i < state.velocities.size(); ++i) {
+            const double velocity = state.velocities[i];
+            if (!std::isfinite(velocity) || std::abs(velocity) >
+                motion_control_pkg::execution::stationaryVelocityLimit(state.names[i], 0.01)) {
+                error = "dynamic WBC requires resting joints before dispatch: " + state.names[i]; return false;
+            }
         }
     }
     expected = start;
@@ -422,7 +429,7 @@ bool WholeBodyModule::read_stationary_body_state(std::vector<double>& q,std::str
     std::map<std::string,std::size_t> indices;
     for(std::size_t i=0;i<20;++i)
         if(!indices.emplace(state.name[i],i).second || !std::isfinite(state.position[i]) ||
-           !std::isfinite(state.velocity[i]) || std::abs(state.velocity[i])>.02) {
+           !std::isfinite(state.velocity[i]) || std::abs(state.velocity[i]) > motion_control_pkg::execution::stationaryVelocityLimit(state.name[i], 0.02)) {
             error="coordinated motion must start with finite stationary joints";return false;
         }
     std::vector<std::string> names{"leg_joint1","leg_joint2","leg_joint3","body_joint","head_yaw_joint","head_pitch_joint"};

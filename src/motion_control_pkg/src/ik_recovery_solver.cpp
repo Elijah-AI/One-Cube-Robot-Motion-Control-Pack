@@ -1,3 +1,4 @@
+#include "motion_control_pkg/motion/self_collision_recovery.hpp"
 #include "motion_control_pkg/miracle_m_algo.hpp"
 #include "motion_control_pkg/motion/ik_seed_sampler.hpp"
 #include "motion_control_pkg/motion/ik_recovery_transport.hpp"
@@ -95,6 +96,7 @@ void IkRecoveryAccess::applyScene(MiracleMAlgo& a,const Json::Value& scene) {
 }
 Json::Value IkRecoveryAccess::evaluate(MiracleMAlgo& a,const Json::Value& request,const Json::Value& seed,const IkStop& stop) {
   IkSingleSeedScope single;IkPlanningStopScope stopped(stop);
+  if (request["kind"]=="self_collision") return evaluateSelfCollision(a,request,seed,stop);
   Eigen::VectorXd q=vectorFrom(seed),out;Json::Value result;bool ok=false;
   if(q.size()!=a.model_.nq||!q.allFinite()||stop())return result;
   if(request["whole"].asBool()) {

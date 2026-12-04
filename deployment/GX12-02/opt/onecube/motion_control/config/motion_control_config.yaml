@@ -1,10 +1,7 @@
 /motion_control_ns/motion_control:
   ros__parameters:
-    # DS485 shared SDK: left A / right B, fixed COM1=2; topic + Action.
-    gripper_type: ds485
-    ds485_gripper_config: /opt/onecube/motion_control/config/ds485_gripper.yaml
 
-    wbc_static_com_enabled: false
+    wbc_static_com_enabled: true
 
     wbc_dynamic_zmp_enabled: false
 
@@ -45,11 +42,11 @@
     dual_arm_planning_frame: base_link
     tf_lookup_timeout_sec: 0.2
 
-    left_arm_tool: gripper  #根据机器人实际配置修改 0.2205
-    left_arm_tool_tf: [0.0115, 0.0205, 0.321, 0.5, -0.5, 0.5, 0.5]   #米；[x,y,z,qx,qy,qz,qw]，从模型末端/SDK法兰到工具TCP
+    left_arm_tool: suck  #根据机器人实际配置修改 0.2205
+    left_arm_tool_tf: [0.0, 0.110, 0.102, 0.5, -0.5, 0.5, 0.5]   #米；[x,y,z,qx,qy,qz,qw]，从模型末端/SDK法兰到工具TCP
     
-    right_arm_tool: gripper    #根据机器人实际配置修改
-    right_arm_tool_tf: [0.0115, -0.0205, 0.321, -0.5, -0.5, -0.5, 0.5]   #米；[x,y,z,qx,qy,qz,qw]，从模型末端/SDK法兰到工具TCP
+    right_arm_tool: ds485_torque    #根据机器人实际配置修改
+    right_arm_tool_tf: [0.0, -0.110, 0.102, 0.5, 0.5, 0.5, -0.5]   #米；[x,y,z,qx,qy,qz,qw]，从模型末端/SDK法兰到工具TCP
 
     # control_mode=1 时，MoveJoints 使用关节阻抗，MovePose 使用笛卡尔阻抗。
     left_joint_impedance_stiffness: [5.0, 5.0, 5.0, 4.0, 3.0, 3.0, 2.0]
@@ -71,8 +68,11 @@
     right_cartesian_impedance_acceleration_ratio: 20
 
     # SDK 顺序：[M, MCP_X, MCP_Y, MCP_Z, I_XX, I_XY, I_XZ, I_YY, I_YZ, I_ZZ]。
-    left_tool_dynamics: [0.80742, 1.8435751112505, -10.126530357417, 236.68617256895, 0.057552408510344, 4.1747003243426e-05, -0.00021814502515481, 0.056785982508976, 0.0029127582254842, 0.00094593880451547]
-    right_tool_dynamics: [0.80742, 1.8435033906205, 9.3988236397775, 236.75723719455, 0.057577773810527, -4.0658196514689e-05, -0.00021821607143453, 0.056822819230806, -0.0027749217962012, 0.00093446617210441]
+    left_tool_dynamics: [1.7, -0.36326579, -174.45006830, -0.57521107,
+      0.005674265845, 0.000000029998, -0.000035481733,
+      0.001812184129, 0.000014284801, 0.004925221043]
+    right_tool_dynamics: [0.35746, -0.36386, -128.866, -0.79,
+      0.000598, 0.0, 0.0, 0.000177, 0.000016, 0.000602]
 
     # chassis_joint_dir: [-1, 1]
 

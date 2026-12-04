@@ -1,3 +1,4 @@
+#include "motion_control_pkg/motion/self_collision_recovery.hpp"
 #include "motion_control_pkg/execution/latest_progress.hpp"
 #include "motion_control_pkg/motion/scoped_collision_scene.hpp"
 #include "motion_control_pkg/execution/stream_timing.hpp"
@@ -59,6 +60,16 @@ motion_control_pkg::motion::ScaledMotionLimits scaledModelMotionLimits(
     for (std::size_t j = 0; j < model_limits.size(); ++j)
         result.velocity[j] = std::min(result.velocity[j], speed * model_limits[j]);
     return result;
+}
+
+template <typename Tables>
+std::array<motion_control_pkg::motion::CcsJoint67Table, 2> recoveryWrists(const Tables& bd)
+{
+    std::array<motion_control_pkg::motion::CcsJoint67Table, 2> tables{};
+    for (unsigned arm=0; arm<2; ++arm)
+        for (unsigned row=0; row<4; ++row)
+            std::copy_n(bd[arm][row], 3, tables[arm][row].begin());
+    return tables;
 }
 
 void sleepUntilTimespec(const timespec& timestamp)
@@ -2380,9 +2391,28 @@ void DualArmModule::execution_loop_move_joint_impl(
             abort_goal(conversion_error); return;
         }
         try {
-            motion_control_pkg::motion::checkChainCollision(*miracle_algo_, goal->enable_collision_check,
-                channel == motion_control_pkg::sdk::ArmChannel::kLeft ? ID_LEFT_ARM : ID_RIGHT_ARM,
-                planned_positions);
+            if (goal->enable_collision_check == 1) {
+                const bool left = channel == motion_control_pkg::sdk::ArmChannel::kLeft;
+                motion_control_pkg::motion::CollisionModeGuard guard(*miracle_algo_, 1);
+                std::vector<double> start, measured;
+                if (!miracle_algo_->getFullJointState(start) ||
+                    !miracle_algo_->mergeSingleArmJoints(true, start, left_current, measured) ||
+                    !miracle_algo_->mergeSingleArmJoints(false, measured, right_current, start)) {
+                    abort_goal("Missing measured start for MoveJ self-collision planning"); return;
+                }
+                motion_control_pkg::motion::SelfCollisionPlan plan{left, start,
+                    {target_joint.begin(), target_joint.end()}, effective_limits, scaled_limits,
+                    recoveryWrists(bd_), std::nullopt};
+                if (!IkRecoveryAccess::planSelfCollision(*miracle_algo_, plan, planned_positions, conversion_error)) {
+                    if (goal_handle->is_canceling()) cancel_goal("MoveJ recovery canceled");
+                    else abort_goal(conversion_error);
+                    return;
+                }
+            } else {
+                motion_control_pkg::motion::checkChainCollision(*miracle_algo_, goal->enable_collision_check,
+                    channel == motion_control_pkg::sdk::ArmChannel::kLeft ? ID_LEFT_ARM : ID_RIGHT_ARM,
+                    planned_positions);
+            }
         } catch (const std::exception& e) { abort_goal(e.what()); return; }
     }
     const auto trajectory_validation =
@@ -2404,7 +2434,7 @@ void DualArmModule::execution_loop_move_joint_impl(
     update_phase_times();
     planning_active = false;
     publish_feedback(25.0F, std::string(arm_name) +
-        " arm Ruckig trajectory ready");
+        " arm joint trajectory ready");
 
     if (goal_handle->is_canceling()) {
         cancel_goal("MoveJoints goal canceled before command submission");
@@ -2815,7 +2845,23 @@ void DualArmModule::execution_loop_move_pose_impl(
     if (!collision_scene) { abort_goal(conversion_error); return; }
     std::vector<std::vector<double>> via_joint_targets;
     std::vector<Eigen::Isometry3d> via_tcp_targets;
-    if (!goal->enable_move_line) {
+    std::string recovery_planner;
+    if (!goal->enable_move_line && goal->via_poses.empty() &&
+        goal->enable_collision_check == 1 && IkRecoveryAccess::enabled(*miracle_algo_)) {
+        std::vector<double> nominal;
+        const auto ik_started = std::chrono::steady_clock::now();
+        if (!miracle_algo_->solveSingleArmCartesianIk(is_left, full_start_q, root_to_model_end, nominal))
+            nominal.clear();
+        result->ik_time += std::chrono::duration<double>(std::chrono::steady_clock::now()-ik_started).count();
+        motion_control_pkg::motion::SelfCollisionPlan plan{is_left, full_start_q, nominal,
+            effective_limits, scaled_limits, recoveryWrists(bd_), root_to_model_end, model_end_to_tool_tcp};
+        if (!IkRecoveryAccess::planSelfCollision(*miracle_algo_, plan, planned_positions, recovery_planner)) {
+            if (goal_handle->is_canceling()) cancel_goal("MoveP recovery canceled");
+            else abort_goal(recovery_planner);
+            return;
+        }
+        planner_name = recovery_planner.c_str();
+    } else if (!goal->enable_move_line) {
         if (!goal->via_poses.empty()) {
             active_arm_path.push_back(current_arm_q);
             std::vector<double> seed = full_start_q;

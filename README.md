@@ -1,5 +1,9 @@
 # One-Cube-Robot-Motion-Control-Pack
 
+本分支对应 GX12-02 的 24 自由度模型。启动时读取运控包安装目录下的 [motion_control_config.yaml](src/motion_control_pkg/launch/config/motion_control_config.yaml)。
+
+普通单臂 MoveJ 和无中间点的 MoveP 可通过 `enable_collision_check=1` 启用自碰撞恢复，换路与换 IK 构型共用 IK 恢复进程池。腰、腿、头的静止速度阈值为 0.04 rad/s。
+
 ROS 2 Humble 全身运控、双臂运动、视觉与任务编排工作区，源码来自 `ylf_wbc`。
 
 - **[GX12-02：.18 标定本体与新搬料框执行器](doc/GX12-02/README.md)**：2026-11-16 机器人源码快照、全套模型/碰撞网格、TCP、动力学及 `/opt` 参数，保留原有关节速度限制；附末端坐标系图和文件校验清单。

@@ -1,4 +1,5 @@
 #include "motion_control_pkg/execution/latest_progress.hpp"
+#include "motion_control_pkg/execution/enable_stationary_velocity.hpp"
 #include "motion_control_pkg/execution/joint_completion.hpp"
 #include "miracle_lower_body_module.hpp"
 #include "com_interfaces/leg_body_motion_goal.hpp"
@@ -17,7 +18,7 @@ namespace miracle {
 namespace {
 using Clock = std::chrono::steady_clock;
 using motion_control_pkg::motion::LegJoints;
-constexpr double kStationary = 0.02;
+constexpr double kStationary = motion_control_pkg::execution::kBodyStationaryVelocity;
 constexpr double kHeldJointTolerance = 0.01;
 constexpr double kBodyPositionTracking = 0.01;  // m, servo tracking guard
 constexpr double kBodyPositionCompletion = 0.001;
@@ -126,7 +127,7 @@ void MiracleLowerBodyModule::execution_loop_body_motion(std::shared_ptr<GoalHand
     };
     const auto initial = readFull();
     for (const auto& entry : initial)
-      if (std::abs(entry.second.second) > kStationary)
+      if (std::abs(entry.second.second) > motion_control_pkg::execution::stationaryVelocityLimit(entry.first, 0.02))
         throw std::runtime_error("All body-motion joints must start stationary: " + entry.first);
     LegJoints start{}, measured{}, velocity{};
     uint64_t sequence = 0;
@@ -179,7 +180,7 @@ void MiracleLowerBodyModule::execution_loop_body_motion(std::shared_ptr<GoalHand
         const bool moving_leg = entry.first == "leg_joint3" ||
             (trajectory.vertical && (entry.first == "leg_joint1" || entry.first == "leg_joint2"));
         if (!moving_leg && (std::abs(state.at(entry.first).first - entry.second.first) > kHeldJointTolerance ||
-            std::abs(state.at(entry.first).second) > kStationary))
+            std::abs(state.at(entry.first).second) > motion_control_pkg::execution::stationaryVelocityLimit(entry.first, 0.02)))
           throw std::runtime_error("Held joint moved during body motion: " + entry.first);
       }
       if (!read_body_orientation_feedback(measured, velocity, sequence, error)) throw std::runtime_error(error);

@@ -264,6 +264,8 @@ void MotionSafety::poll(SafetyClock::time_point now) {
     if (!new_frame && old.acquired!=SafetyClock::time_point{} &&
         (sample.position!=old.position || sample.velocity!=old.velocity)) valid=false;
     double speed=0;
+    const double stationary_limit_rad_s = ((1U << i) & kBodySafety) ? kBodyStationaryVelocity : 0.01;
+    bool moving=false;
     if (valid) for (std::size_t j=0;j<c.joints.size();++j) {
       const auto joint=p.effectiveJoint(i,j); const double q=sample.position[j], v=sample.velocity[j];
       if (!std::isfinite(q)||!std::isfinite(v)||q<joint.lower-1e-6||q>joint.upper+1e-6||std::abs(v)>joint.velocity+1e-6) {
@@ -286,9 +288,11 @@ void MotionSafety::poll(SafetyClock::time_point now) {
         if(std::abs(q)<std::abs(p.home_best[j]))p.home_best[j]=q;
         if(q>=normal.lower+.002 && q<=normal.upper-.002)p.home_inside[j]=true;
       }
-      speed=std::max(speed,std::abs(v));
+      double joint_speed=std::abs(v);
       if (new_frame && old.acquired!=SafetyClock::time_point{})
-        speed=std::max(speed,std::abs(q-old.position[j])/(seconds(sample.acquired)-seconds(old.acquired)));
+        joint_speed=std::max(joint_speed,std::abs(q-old.position[j])/(seconds(sample.acquired)-seconds(old.acquired)));
+      speed=std::max(speed,joint_speed);
+      moving |= joint_speed > stationary_limit_rad_s;
     }
     c.healthy=valid;
     if (!valid) {
@@ -306,7 +310,7 @@ void MotionSafety::poll(SafetyClock::time_point now) {
       for(std::size_t j=0;j<sample.position.size();++j)if(std::abs(sample.position[j]-c.held_position[j])>0.01)
         p.trip("uncommanded joint moved: "+c.joints[j].name,observed);
     }
-    if (speed>0.01) { c.stable_since.reset(); c.stable_frames=0; }
+    if (moving) { c.stable_since.reset(); c.stable_frames=0; }
     else if (new_frame) {
       if (!c.stable_since) c.stable_since=sample.acquired;
       ++c.stable_frames;

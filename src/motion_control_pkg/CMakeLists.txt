@@ -255,7 +255,7 @@ endif()
 add_executable(motion_control_node ${SOURCES})
 
 # Shared production planning core, independent of hardware SDKs.
-add_library(motion_planning_core STATIC src/miracle_m_algo.cpp src/parallel_planning.cpp src/ik_recovery_client.cpp src/ik_recovery_solver.cpp src/motion/leg_body_orientation.cpp src/motion/leg_body_motion.cpp src/motion/tcp_level_constraint.cpp src/motion/rigid_grasp_constraint.cpp)
+add_library(motion_planning_core STATIC src/miracle_m_algo.cpp src/parallel_planning.cpp src/ik_recovery_client.cpp src/ik_recovery_solver.cpp src/self_collision_recovery.cpp src/motion/leg_body_orientation.cpp src/motion/leg_body_motion.cpp src/motion/tcp_level_constraint.cpp src/motion/rigid_grasp_constraint.cpp)
 target_sources(motion_planning_core PRIVATE src/motion/leader_follower_plan.cpp)
 target_include_directories(motion_planning_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -613,6 +613,15 @@ if(BUILD_TESTING)
     ament_target_dependencies(test_tcp_level_planning rclcpp_action tf2 tf2_ros tf2_geometry_msgs)
     add_test(NAME tcp_level_planning COMMAND test_tcp_level_planning "${CMAKE_CURRENT_SOURCE_DIR}/../..")
     set_tests_properties(tcp_level_planning PROPERTIES ENVIRONMENT "ROS_DOMAIN_ID=216;ROS_LOCALHOST_ONLY=1")
+endif()
+
+option(WBC_SELF_COLLISION_PROBE "Build offline single-arm self-collision recovery experiment" OFF)
+if(WBC_SELF_COLLISION_PROBE)
+    set(probe_dir "${CMAKE_CURRENT_SOURCE_DIR}/../../tools/self_collision_recovery")
+    add_executable(self_collision_probe EXCLUDE_FROM_ALL
+        ${probe_dir}/main.cpp ${probe_dir}/route.cpp ${probe_dir}/pose.cpp)
+    target_link_libraries(self_collision_probe motion_planning_core)
+    ament_target_dependencies(self_collision_probe ament_index_cpp)
 endif()
 
 option(WBC_MUJOCO_VALIDATION "Build hardware-free trajectory exporter for MuJoCo" OFF)

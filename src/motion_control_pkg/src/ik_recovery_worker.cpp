@@ -73,13 +73,19 @@ struct Pool {
     const auto id=request["id"].asUInt64();const auto count=request["seeds"].size();
     if(!id||count<1||count>96)throw std::runtime_error("invalid recovery request");
     const double seed_budget=request["seed_timeout_s"].asDouble(),total_budget=request["request_timeout_s"].asDouble();
-    if(!(seed_budget>0&&seed_budget<=.5&&total_budget>0&&total_budget<=30))throw std::runtime_error("invalid recovery budget");
+    const double max_candidate_s=request["kind"]=="self_collision" ? 2.0 : 0.5;
+    if(!(seed_budget>0&&seed_budget<=max_candidate_s&&total_budget>0&&total_budget<=30))throw std::runtime_error("invalid recovery budget");
     const auto deadline=after(total_budget);active->store(id,std::memory_order_release);
     unsigned next=0,timeouts=0;bool stopping=false,success=false,awaiting=false;
     std::deque<Json::Value> candidates;
     while(true) {
       if(IkClock::now()>=deadline&&!success)stopping=true;
-      if(stopping){active->store(0,std::memory_order_release);candidates.clear();awaiting=false;}
+      if(stopping){
+        active->store(0,std::memory_order_release);candidates.clear();awaiting=false;
+        // Bound the drain even if an in-flight trajectory library call cannot poll stop.
+        const auto drain_deadline=after(.20);
+        for(auto& w:workers)if(w.busy)w.deadline=std::min(w.deadline,drain_deadline);
+      }
       // Prefer candidate validation before dispatching more work.
       if(!stopping&&!awaiting&&!candidates.empty()) {
         Json::Value candidate=candidates.front();candidates.pop_front();candidate["op"]="candidate";
