@@ -16,6 +16,7 @@ struct Sim {
   unsigned ticks{},writes{},disables{};
   int failure{};
   bool blocked{};
+  float velocity_during_confirmation{};
   std::vector<DriverSDK::motorTargetStruct> last;
   std::string error;
   Sim() {
@@ -32,6 +33,8 @@ struct Sim {
       ++s.frame.sequence;s.frame.acquired=s.now;
       if(s.ticks>4 && s.failure!=2)for(auto id:s.ids)s.frame.motors[id].statusWord=0x0237;
       if(s.ticks==8) {
+        if (s.velocity_during_confirmation != 0.0f)
+          s.frame.motors[31].vel = s.velocity_during_confirmation;
         if(s.failure==3)s.frame.motors[31].statusWord=0x0231;
         if(s.failure==4)s.frame.motors[31].errorCode=0x7121;
         if(s.failure==5)s.blocked=true;
@@ -63,13 +66,30 @@ int main()try {
   std::cout<<"PASS stale PDO, timeout, lost enable, drive fault, stop, displacement, sequence failure; no retry\n";
   for(int mode=0;mode<4;++mode) {
     Sim s;
-    if(mode==0)s.frame.motors[31].vel=.02;
+    if(mode==0)s.frame.motors[31].vel=.0401f;
     if(mode==1)s.frame.motors[31].errorCode=1;
     if(mode==2)s.frame.acquired=s.now-100ms;
     if(mode==3)s.blocked=true;
     require(!s.run() && s.writes==0 && s.disables==0,"invalid preflight wrote targets");
   }
   std::cout<<"PASS preflight rejects moving, faulted, stale and fenced states before enable\n";
+  for (const float sign : {-1.0f, 1.0f}) {
+    Sim boundary;
+    boundary.frame.motors[31].vel = sign * .04f;
+    boundary.velocity_during_confirmation = sign * .04f;
+    require(boundary.run(), "head velocity at 0.04 rad/s should allow initial enable");
+
+    Sim preflight;
+    preflight.frame.motors[31].vel = sign * .0401f;
+    require(!preflight.run() && preflight.writes == 0 && preflight.disables == 0,
+            "out-of-range preflight velocity should prevent any write");
+
+    Sim confirmation;
+    confirmation.velocity_during_confirmation = sign * .0401f;
+    require(!confirmation.run() && confirmation.writes > 0 && confirmation.disables == 1,
+            "out-of-range confirmation velocity should release the enabled drive");
+  }
+  std::cout<<"PASS signed 0.04 rad/s head enable and confirmation boundaries\n";
   auto safety=std::make_shared<execution::MotionSafety>();
   std::vector<execution::SafetyJoint> joints{{"head_yaw_joint",-2.92,2.92,.2},{"head_pitch_joint",-.62,.41,.2}};
   std::uint64_t seq=0;
