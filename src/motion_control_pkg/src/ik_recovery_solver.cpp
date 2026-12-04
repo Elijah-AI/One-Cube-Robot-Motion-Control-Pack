@@ -1,4 +1,6 @@
+#include "motion_control_pkg/motion/self_collision_recovery.hpp"
 #include "motion_control_pkg/miracle_m_algo.hpp"
+#include "motion_control_pkg/motion/leg_body_motion.hpp"
 #include "motion_control_pkg/motion/ik_seed_sampler.hpp"
 #include "motion_control_pkg/motion/ik_recovery_transport.hpp"
 #include <pinocchio/algorithm/frames.hpp>
@@ -95,12 +97,18 @@ void IkRecoveryAccess::applyScene(MiracleMAlgo& a,const Json::Value& scene) {
 }
 Json::Value IkRecoveryAccess::evaluate(MiracleMAlgo& a,const Json::Value& request,const Json::Value& seed,const IkStop& stop) {
   IkSingleSeedScope single;IkPlanningStopScope stopped(stop);
+  if (request["kind"]=="self_collision") return evaluateSelfCollision(a,request,seed,stop);
   Eigen::VectorXd q=vectorFrom(seed),out;Json::Value result;bool ok=false;
   if(q.size()!=a.model_.nq||!q.allFinite()||stop())return result;
   if(request["whole"].asBool()) {
     std::optional<Eigen::Isometry3d> left,right;if(!request["left"].isNull())left=poseFrom(request["left"]);if(!request["right"].isNull())right=poseFrom(request["right"]);
     std::array<double,4> weights;for(unsigned i=0;i<4;++i)weights[i]=request["weights"][i].asDouble();
-    ok=a.solveWholeBodyIKOnce(q,left,right,out,weights,ik_transport::after(request["seed_timeout_s"].asDouble()),request["collision"].asBool(),request["waist"].asBool());
+    std::optional<double> final_tilt_rad;
+    if (request.isMember("final_tilt_rad"))
+      final_tilt_rad = request["final_tilt_rad"].asDouble();
+    ok = a.solveWholeBodyIKOnce(q, left, right, out, weights,
+        ik_transport::after(request["seed_timeout_s"].asDouble()),
+        request["collision"].asBool(), request["waist"].asBool(), final_tilt_rad);
   }else if(request["mode"].asInt()==2)ok=a.solveDualIKKernel(q,poseFrom(request["left"]),poseFrom(request["right"]),out);
   else {MiracleMAlgo::SingleArmIkWorkspace workspace;ok=a.solveIKKernel(q,poseFrom(request["left"]),out,request["mode"].asInt(),workspace,*a.data_,false,stop);}
   result["solved"]=ok&&!stop();if(result["solved"].asBool())result["q"]=vectorJson(out);return result;
@@ -116,7 +124,8 @@ IkRecoveryStats MiracleMAlgo::ikRecoveryStats() const {return ik_recovery_?ik_re
 
 bool MiracleMAlgo::recoverIk(const Eigen::VectorXd& reference,const std::optional<Eigen::Isometry3d>& left,
     const std::optional<Eigen::Isometry3d>& right,Eigen::VectorXd& result,int mode,bool whole,
-    const std::array<double,4>& weights,bool collision,bool waist,pinocchio::Data& data,const PlanningStop& stop) {
+    const std::array<double,4>& weights,bool collision,bool waist,pinocchio::Data& data,const PlanningStop& stop,
+    std::optional<double> final_tilt_rad) {
   if(!ik_recovery_||ik_single_seed_kernel||ik_recovery_suppressed)return false;
   const auto recovery_deadline=ik_transport::after(ik_recovery_->options().request_timeout_s);
   auto cancelled=[&]{return IkClock::now()>=recovery_deadline||ikPlanningStopped()||(stop&&stop())||(ik_recovery_stop_&&ik_recovery_stop_());};
@@ -134,6 +143,7 @@ bool MiracleMAlgo::recoverIk(const Eigen::VectorXd& reference,const std::optiona
     const auto population=seeds::generate(sample,ik_recovery_->options().seeds,{},feasible,cancelled);
     if(cancelled()||population.seeds.empty())return false;
     Json::Value request;request["whole"]=whole;request["mode"]=mode;request["collision"]=collision;request["waist"]=waist;
+    if (final_tilt_rad) request["final_tilt_rad"] = *final_tilt_rad;
     if(left)request["left"]=poseJson(*left);
     if(right)request["right"]=poseJson(*right);
     for(double w:weights)request["weights"].append(w);
@@ -152,6 +162,14 @@ bool MiracleMAlgo::recoverIk(const Eigen::VectorXd& reference,const std::optiona
       if(whole)match=(!left||matches(left_ee_frame_id_,*left))&&(!right||matches(right_ee_frame_id_,*right));
       else if(mode==2)match=matches(left_ee_frame_id_,*left)&&matches(right_ee_frame_id_,*right);
       else match=left&&matches(mode==0?left_ee_frame_id_:mode==1?right_ee_frame_id_:mode==3?head_ee_frame_id_:leg_ee_frame_id_,*left);
+      if (final_tilt_rad) {
+        const auto base = model_.getFrameId("base_link");
+        const auto body = model_.getFrameId("body_link");
+        if (base >= model_.frames.size() || body >= model_.frames.size()) return false;
+        const Eigen::Vector3d axis = data.oMf[base].rotation().transpose() * data.oMf[body].rotation().col(2);
+        if (!(bodyTiltErrorRad(axis, bodyTiltDirection(*final_tilt_rad)) <= kFinalBodyTiltPlanningToleranceRad))
+          return false;
+      }
       if(!match||!feasible(values)||cancelled())return false;
       accepted=std::move(q);return true;
     };
@@ -178,11 +196,12 @@ bool MiracleMAlgo::solveDualIK(const Eigen::VectorXd& q,const Eigen::Isometry3d&
 }
 bool MiracleMAlgo::solveWholeBodyIK(const Eigen::VectorXd& q,const std::optional<Eigen::Isometry3d>& left,
     const std::optional<Eigen::Isometry3d>& right,Eigen::VectorXd& out,const std::array<double,4>& weights,
-    double pitch,double timeout,std::size_t attempts,bool collision,bool waist,bool continuous) {
+    double pitch,double timeout,std::size_t attempts,bool collision,bool waist,bool continuous, std::optional<double> final_tilt_rad) {
   std::lock_guard<std::recursive_mutex> lock(pinocchio_data_mutex_);
   if(ikPlanningStopped()||q.size()!=model_.nq||!q.allFinite()||!poseValid(left)||!poseValid(right)||(!left&&!right)||!std::isfinite(timeout)||timeout<=0)return false;
   if(!std::all_of(weights.begin(),weights.end(),[](double w){return std::isfinite(w)&&w>=0.;}))return false;
-  if(solveWholeBodyIKPrimary(q,left,right,out,weights,pitch,timeout,attempts,collision,waist))return true;
+  if (final_tilt_rad && !std::isfinite(*final_tilt_rad)) return false;
+  if(solveWholeBodyIKPrimary(q,left,right,out,weights,pitch,timeout,attempts,collision,waist,final_tilt_rad))return true;
   if(continuous||attempts==0)return false;
-  return recoverIk(q,left,right,out,2,true,weights,collision,waist,*data_);
+  return recoverIk(q,left,right,out,2,true,weights,collision,waist,*data_,{},final_tilt_rad);
 }

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "motion_control_pkg/execution/enable_stationary_velocity.hpp"
 #include "motion_control_pkg/sdk/ethercat_feedback_validity.hpp"
 #include <algorithm>
 #include <chrono>
@@ -55,7 +56,7 @@ public:
     if (!check(error) || !read(sample,error) || !valid()) return false;
     std::vector<DriverSDK::motorTargetStruct> targets(ids.size());
     for (std::size_t i=0;i<ids.size();++i) {
-      if (std::abs(sample.motors[ids[i]].vel)>.01) {
+      if (std::abs(sample.motors[ids[i]].vel)>execution::enableStationaryVelocity(ids[i])) {
         error="initial enable requires stationary motors";return false;
       }
       targets[i].pos=sample.motors[ids[i]].pos;targets[i].enabled=1;
@@ -81,11 +82,12 @@ public:
       bool all_enabled=true;
       for (std::size_t i=0;i<ids.size();++i) {
         const auto& motor=sample.motors[ids[i]];
-        if (std::abs(motor.pos-targets[i].pos)>.01 || std::abs(motor.vel)>.01) {
+        if (std::abs(motor.pos-targets[i].pos)>.01 || std::abs(motor.vel)>execution::enableStationaryVelocity(ids[i])) {
           error="motor moved during initial enable: alias="+std::to_string(ids[i]+1)+
             " measured="+std::to_string(motor.pos)+" hold="+std::to_string(targets[i].pos)+
             " delta="+std::to_string(motor.pos-targets[i].pos)+
-            " velocity="+std::to_string(motor.vel)+" (limits: abs(delta)<=0.01 rad, abs(velocity)<=0.01 rad/s)";
+            " velocity="+std::to_string(motor.vel)+" (limits: abs(delta)<=0.01 rad, abs(velocity)<="+
+            std::to_string(execution::enableStationaryVelocity(ids[i]))+" rad/s)";
           return false;
         }
         const bool enabled=ethercatFeedbackOperational(motor);

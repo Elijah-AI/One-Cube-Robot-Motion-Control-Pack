@@ -18,6 +18,7 @@ find_package(rclcpp REQUIRED)
 find_package(rcutils REQUIRED)
 find_package(std_srvs REQUIRED)
 find_package(Threads REQUIRED)
+find_package(yaml-cpp REQUIRED)
 find_package(ds485_interfaces REQUIRED)
 
 # ---------------- MarvinSDK（只用末端透传相关接口）----------------
@@ -41,8 +42,7 @@ set(ds485_core_sources
   src/servo/serial_transaction.cpp
   src/servo/ds485_protection.cpp
   src/servo/ds485_servo.cpp
-  src/servo/ds485_servo_group.cpp
-  src/gripper/gripper_controller.cpp
+  src/gripper/trajectory_controller.cpp
   src/rs485/bus_worker.cpp
   src/gripper/ds485_gripper.cpp
 )
@@ -71,18 +71,18 @@ set_target_properties(ds485_rs485 PROPERTIES POSITION_INDEPENDENT_CODE ON)
 set(ds485_node_sources src/node/ds485_node.cpp src/node/ds485_setup.cpp
   src/node/ds485_interfaces.cpp src/node/ds485_torque.cpp)
 add_library(ds485_control STATIC ${ds485_core_sources} ${ds485_node_sources}
-  src/node/embedded_torque.cpp
+  src/node/embedded_torque.cpp src/gripper/gripper_controller.cpp src/gripper/gripper_config.cpp
   src/rs485/serial_rs485_port.cpp src/rs485/marvin_rs485_port.cpp)
 target_include_directories(ds485_control PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>
   PRIVATE third_party/marvin_sdk/include)
-target_link_libraries(ds485_control PUBLIC Threads::Threads)
+target_link_libraries(ds485_control PUBLIC Threads::Threads yaml-cpp)
 ament_target_dependencies(ds485_control PUBLIC rclcpp std_srvs ds485_interfaces rcutils)
 set_target_properties(ds485_control PROPERTIES POSITION_INDEPENDENT_CODE ON)
 install(TARGETS ds485_control EXPORT export_ds485_control ARCHIVE DESTINATION lib)
 install(DIRECTORY include/ DESTINATION include)
 ament_export_targets(export_ds485_control HAS_LIBRARY_TARGET)
-ament_export_dependencies(Threads rclcpp std_srvs ds485_interfaces rcutils)
+ament_export_dependencies(Threads yaml-cpp rclcpp std_srvs ds485_interfaces rcutils)
 
 add_executable(ds485_node src/node/main.cpp ${ds485_node_sources})
 target_link_libraries(ds485_node ds485_core ds485_rs485)
@@ -94,7 +94,7 @@ set_target_properties(ds485_node PROPERTIES INSTALL_RPATH "\$ORIGIN")
 install(TARGETS ds485_node DESTINATION lib/${PROJECT_NAME})
 install(FILES ${MARVIN_LIB_DIR}/libMarvinSDK.so DESTINATION lib/${PROJECT_NAME})
 install(PROGRAMS scripts/gripper scripts/servo DESTINATION lib/${PROJECT_NAME})
-install(DIRECTORY config launch DESTINATION share/${PROJECT_NAME})
+install(DIRECTORY config launch doc DESTINATION share/${PROJECT_NAME})
 
 # ---------------- 离线测试（不需要机械臂和舵机）----------------
 if(BUILD_TESTING)
@@ -102,7 +102,6 @@ if(BUILD_TESTING)
     test/test_bus_worker.cpp
     test/test_trajectory.cpp
     test/test_transaction.cpp
-    test/test_servo_group.cpp
     test/test_ds485.cpp
     test/fake_servo_port.cpp
   )
@@ -110,21 +109,21 @@ if(BUILD_TESTING)
   target_link_libraries(ds485_offline_test ds485_core)
   target_compile_options(ds485_offline_test PRIVATE -UNDEBUG)
   add_test(NAME ds485_offline_test COMMAND ds485_offline_test)
+  add_executable(test_gripper_controller test/test_gripper_controller.cpp
+    test/fake_servo_port.cpp test/marvin_link_spy.cpp)
+  target_include_directories(test_gripper_controller PRIVATE test)
+  target_link_libraries(test_gripper_controller ds485_control)
+  add_test(NAME ds485_controller COMMAND test_gripper_controller)
+  add_executable(test_gripper_config test/test_gripper_config.cpp)
+  target_link_libraries(test_gripper_config ds485_control)
+  add_test(NAME ds485_config COMMAND test_gripper_config
+    ${CMAKE_CURRENT_SOURCE_DIR}/config/ds485_driver.yaml 4800)
   find_package(Python3 REQUIRED COMPONENTS Interpreter)
   add_test(NAME ds485_ros_pty COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_CURRENT_SOURCE_DIR}/test/test_ros_pty.py $<TARGET_FILE:ds485_node>)
   add_test(NAME ds485_torque_pty COMMAND ${Python3_EXECUTABLE} -B
     ${CMAKE_CURRENT_SOURCE_DIR}/test/test_torque_pty.py $<TARGET_FILE:ds485_node>)
-  add_test(NAME ds485_multi_torque_pty COMMAND ${Python3_EXECUTABLE} -B
-    ${CMAKE_CURRENT_SOURCE_DIR}/test/test_multi_torque_pty.py $<TARGET_FILE:ds485_node>)
   set_tests_properties(ds485_ros_pty ds485_torque_pty PROPERTIES TIMEOUT 60)
-  add_executable(ds485_test_host test/embedded_host.cpp test/marvin_link_spy.cpp)
-  target_link_libraries(ds485_test_host ds485_control)
-  add_test(NAME ds485_embedded_right COMMAND ${Python3_EXECUTABLE} -B
-    ${CMAKE_CURRENT_SOURCE_DIR}/test/test_embedded_right.py $<TARGET_FILE:ds485_test_host>
-    ${CMAKE_CURRENT_SOURCE_DIR}/config/ds485_driver.yaml)
-  set_tests_properties(ds485_embedded_right PROPERTIES TIMEOUT 45)
-  set_tests_properties(ds485_multi_torque_pty PROPERTIES TIMEOUT 90)
 endif()
 
 ament_package()

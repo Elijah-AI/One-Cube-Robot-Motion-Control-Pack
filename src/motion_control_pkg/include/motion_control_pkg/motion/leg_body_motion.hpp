@@ -1,8 +1,21 @@
 #pragma once
 
 #include "motion_control_pkg/motion/leg_body_orientation.hpp"
+#include <cmath>
 
 namespace motion_control_pkg::motion {
+// body_link +Z expressed in base_link. Rotation about this axis is free.
+inline Eigen::Vector3d bodyTiltDirection(double radians) {
+  return {std::sin(radians), 0.0, std::cos(radians)};
+}
+
+inline double bodyTiltErrorRad(const Eigen::Vector3d& axis, const Eigen::Vector3d& target) {
+  return std::atan2(axis.cross(target).norm(), axis.dot(target));
+}
+
+inline constexpr double kFinalBodyTiltPlanningToleranceRad = 0.002;
+inline constexpr double kFinalBodyTiltCompletionToleranceRad = 0.01;
+
 enum class LegBodyMotionMode : unsigned char { Tilt = 1, RelativeHeight = 2, AbsoluteHeight = 3 };
 
 struct LegBodyMotionTrajectory {

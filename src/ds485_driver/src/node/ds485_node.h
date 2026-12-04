@@ -15,13 +15,11 @@
 #include "ds485_interfaces/srv/servo_write_register.hpp"
 #include "ds485_driver/bus_worker.h"
 #include "ds485_driver/ds485_gripper.h"
-#include "ds485_driver/ds485_servo_group.h"
-#include "ds485_driver/gripper_controller.h"
+#include "ds485_driver/trajectory_controller.h"
 #include "ds485_driver/embedded_torque.h"
 #include <atomic>
 #include <optional>
 #include <set>
-#include <vector>
 
 namespace srv = ds485_interfaces::srv;
 using namespace ds485_interfaces::msg;
@@ -38,34 +36,14 @@ struct Goal
     uint32_t timeout = 0;
     Reply finish, accepted;
 };
-// 一侧总线上的一台从站。以下字段只由本侧总线线程访问。
-struct Motor
-{
-    std::unique_ptr<Ds485Servo> servo;
-    // 恒定 PWM 时乘到请求值上。同侧镜像安装的舵机配 -1，使同一请求产生同向夹持。
-    int direction = 1;
-    // 电机模式专用反馈。position 模式每侧只有一台，沿用 Side::sample。
-    ServoStatus sample{};
-    double last_valid_ms = -1;
-    std::string last_error;
-    // 从首次准备输出到制动并恢复模式期间保留进入时的 0x5A。
-    std::optional<uint8_t> original_mode;
-    // 本次输出后在反馈中读到与请求同向的非零 PWM。
-    bool started = false;
-    // 已启动后连续几轮读不到同向输出（复位、漏收或被固件截断）。多台时达到 2 轮整侧停止。
-    int idle_rounds = 0;
-    bool stop_confirmed = false;
-};
 struct TorqueSession
 {
+    // 本侧总线线程从首次准备输出到制动并恢复模式期间保留进入时的模式。
+    std::optional<uint8_t> original_mode;
     // 非零输出成功发送后置位，开始停止时清零。制动是否已证实另见 stop_confirmed。
     bool active = false;
     // 最近一条命令或异常的处理结果，由总线线程发布到健康话题。
     std::string reason;
-    int16_t pwm = 0;          // 当前请求，未乘方向
-    double sent_ms = -1;      // 运动帧交给传输层的时刻
-    bool verify_start = false; // 多台无应答同步帧：等待每台反馈出同向 PWM
-    int rounds = 0;            // 本次输出后完整读完整侧反馈的轮数；未满 2 轮不判启动失败
 };
 struct Side
 {
@@ -75,13 +53,7 @@ struct Side
     bool enabled = false;
     std::string name, endpoint;
     std::unique_ptr<Rs485Port> port;
-    // 同一总线的全部舵机共用一个事务管理器，隔离窗、迟到包清理和统计按整条总线计算。
-    std::unique_ptr<ds485::SerialTransactionManager> transactions;
-    // 配置顺序。motors[0] 是 position 模式的舵机和维护服务的默认对象。
-    std::vector<Motor> motors;
-    Ds485Servo *servo = nullptr; // motors[0].servo
-    std::unique_ptr<ds485::Ds485ServoGroup> group;
-    int start_confirm_ms = 0;
+    std::unique_ptr<Ds485Servo> servo;
     std::unique_ptr<Ds485Gripper> gripper;
     std::unique_ptr<ds485::GripperController> control;
     Worker bus;
@@ -129,14 +101,8 @@ class Ds485Node : public rclcpp::Node
     void TorqueCommand(Side &s, const srv::ServoSetTorque::Request &q, srv::ServoSetTorque::Response &r);
     bool PrepareMotor(Side &s, std::string &why);
     bool StopMotor(Side &s, const std::string &why, srv::ServoSetTorque::Response *response = nullptr);
-    // zero 非空时，同步方式下对其中为 true 的舵机在单播开关前先单播零输出。
-    bool StopMotors(Side &s, uint8_t mode, const std::vector<bool> *zero = nullptr);
-    static bool MotorFeedback(Motor &m);
-    std::string MonitorMotors(Side &s);
     void TorqueTick(Side &s);
     const char *TorquePhase(const Side &s) const;
-    static bool ModePending(const Side &s);
-    static Motor *FindMotor(Side &s, int servo_id);
     template <class Service, class F> void ServiceRoute(const std::string &name, F callback);
     template <class Service, class F> void Maintenance(const std::string &name, F op);
     void Command(const GripperCommand &msg);
@@ -152,9 +118,7 @@ class Ds485Node : public rclcpp::Node
     void Fault(Side &s, const std::string &why, bool communication = false);
     void Finish(Side &s, uint8_t result, const std::string &reason);
     void Publish(Side &s, bool force = false);
-    void State(Side &s, const ServoStatus &sample, uint8_t servo_id, const std::string &error, ServoState &msg);
-    void Health(Side &s, const ServoStatus &sample, uint8_t servo_id, double last_valid_ms,
-        const std::string &error, bool stop_confirmed, bool warning, double now);
+    void State(Side &s, ServoState &msg);
     void Result(uint32_t id, uint8_t side, uint8_t code, const std::string &why, const ServoStatus &sample);
     Side sides_[2];
     bool use_marvin_ = false, allow_raw_write_ = false, raw_hex_ = false;

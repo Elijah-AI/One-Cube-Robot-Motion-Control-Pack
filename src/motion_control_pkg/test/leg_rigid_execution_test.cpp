@@ -1,7 +1,9 @@
 #include "whole_body_hardware_traps.hpp"
 #include "rigid_grasp_fixture.hpp"
 #include "motion_control_pkg/execution/motion_safety.hpp"
+#include "motion_control_pkg/kinematics/transform_utils.hpp"
 #include <rclcpp_action/rclcpp_action.hpp>
+#include <limits>
 #include <mutex>
 #include <iostream>
 
@@ -15,6 +17,7 @@ public:
   std::vector<double> q;
   std::mutex mutex;
   std::string scenario;
+  int leader_id{-1};
   std::array<std::vector<std::string>,4> names;
   std::array<std::uint64_t,4> seq{};
   std::atomic<int> reservations{0},dispatches{0},canceled_children{0};
@@ -50,8 +53,10 @@ public:
     return true;
   }
   bool prepare_dispatch(const Path& l,const Path& r,const Path& p,std::uint8_t mode,std::string& e) override {
-    require(reservations==4 && mode==0,"dispatch without all resource reservations");
-    require(l.size()==r.size() && l.size()==p.size(),"unsynchronized path lengths");
+    require(reservations==(leader_id<0 ? 4 : 3) && mode==0,"dispatch without all resource reservations");
+    require(!l.empty() && l.size()==r.size(),"unsynchronized arm path lengths");
+    if (leader_id==0 || leader_id==1) require(p.empty(),"arm-only MoveP prepared leg commands");
+    else require(p.size()==l.size(),"unsynchronized leg path length");
     if(scenario=="prepare_failure") {e="injected preparation failure";return false;}
     if(scenario=="start_changed") {std::lock_guard<std::mutex> lock(mutex);q[index("body_joint")]+=.03;}
     return true;
@@ -61,13 +66,13 @@ public:
     if(!permit || !permit.validate(1U<<channel,target)) return false;
     {
       std::lock_guard<std::mutex> lock(mutex);
-      if(scenario!="not_at_target") for(std::size_t j=0;j<target.size();++j) q[index(names[channel][j])]=target[j];
+      if(scenario!="not_at_target" && scenario!="leader_6_measured_tilt") for(std::size_t j=0;j<target.size();++j) q[index(names[channel][j])]=target[j];
     }
     return permit.committed(1U<<channel,target);
   }
   bool delay(const Cancel& cancel,std::string& error) {
     for(int i=0;i<40;++i) {
-      if(i==5 && (scenario=="grasp_violation" || scenario=="head_moved") && !injected.exchange(true)) {
+      if(i==5 && (scenario=="grasp_violation" || scenario=="leader_slip" || scenario=="head_moved") && !injected.exchange(true)) {
         std::lock_guard<std::mutex> lock(mutex);
         q[index(scenario=="head_moved"?"head_pitch_joint":"Joint2_R")]+=.03;
       }
@@ -106,18 +111,129 @@ public:
   }
 };
 
+static void exerciseLeaderAction(WholeBodyModule& whole, FakeLegBackend& backend, const RigidFixture& fixture) {
+  using namespace std::chrono_literals;
+  auto node=backend.node;
+  auto server=rclcpp_action::create_server<MovePose>(node,"/offline_rigid_leader",
+    [](const auto&,auto){return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;},
+    [](auto){return rclcpp_action::CancelResponse::ACCEPT;},
+    [&](auto handle){whole.start_execution_move_pose(handle);});
+  auto client=rclcpp_action::create_client<MovePose>(node,"/offline_rigid_leader");
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(node);
+  require(client->wait_for_action_server(3s),"leader Action unavailable");
+  MovePose::Goal goal;
+  goal.arm_id=backend.leader_id; goal.keep_grasp_rigid=true; goal.grasp_position_tolerance_m=.002;
+  goal.speed=.3; goal.timeout_ms=10000; goal.target_pose.header.frame_id="base_link";
+  const bool left=goal.arm_id==0 || goal.arm_id==5;
+  Eigen::Isometry3d master;
+  require(backend.model->getFramePoseAtConfiguration("base_link",left?"gripper_base_l_link":"gripper_base_r_link",
+        backend.q,master),"leader FK");
+  master=master*(left ? fixture.left_tool : fixture.right_tool);
+  if (backend.scenario == "leader_5_upright" || backend.scenario == "leader_6_measured_tilt") {
+    // Same TCP target, new body direction. The terminal IK must still run.
+    goal.constrain_final_body_tilt = true;
+    goal.final_body_tilt_deg = backend.scenario == "leader_5_upright" ? 0.0 : 1.0;
+  } else if (backend.scenario != "leader_hold") {
+    master.translation().z() += .002;
+  }
+  if (backend.scenario == "leader_6_forward" || backend.scenario == "leader_5_backward" ||
+      backend.scenario == "leader_6_waist_only") {
+    goal.constrain_final_body_tilt = true;
+    goal.final_body_tilt_deg = left ? -5.0 : 5.0;
+    goal.whole_body_waist_only = backend.scenario == "leader_6_waist_only";
+    if (backend.scenario == "leader_6_forward") goal.enable_collision_check = 1;
+    if (backend.scenario == "leader_5_backward") {
+      auto via = goal.target_pose;
+      via.pose = motion_control_pkg::kinematics::isometryToPose(master);
+      goal.via_poses.push_back(via);
+    }
+    master.translation().z() += .01;
+  }
+  if (backend.scenario=="leader_tilt") master.linear()=Eigen::AngleAxisd(.05,Eigen::Vector3d::UnitX())*master.linear();
+  goal.target_pose.pose=motion_control_pkg::kinematics::isometryToPose(master);
+  auto accepted=client->async_send_goal(goal);
+  require(executor.spin_until_future_complete(accepted,3s)==rclcpp::FutureReturnCode::SUCCESS &&
+          accepted.get()!=nullptr,"leader acceptance timeout");
+  auto result=client->async_get_result(accepted.get());
+  require(executor.spin_until_future_complete(result,12s)==rclcpp::FutureReturnCode::SUCCESS,"leader result timeout");
+  const auto reply=result.get();
+  const auto until=Time::clock::now()+1s;
+  while(!whole.is_idle() && Time::clock::now()<until) std::this_thread::sleep_for(2ms);
+  require(whole.is_idle() && backend.reservations==0,"leader resource leak");
+  if (backend.scenario=="leader_tilt") {
+    require(!reply.result->success && backend.dispatches==0,"sent samples for incompatible leader tilt");
+  } else if (backend.scenario == "leader_6_waist_only") {
+    require(!reply.result->success && backend.dispatches == 0 &&
+            reply.result->error_message.find("cannot change the body tilt") != std::string::npos,
+            "incompatible frozen legs dispatched");
+  } else if (backend.scenario == "leader_6_measured_tilt") {
+    require(!reply.result->success && backend.dispatches == 2 &&
+            reply.result->left_final_distance_error_m < .003 && reply.result->right_final_distance_error_m < .003 &&
+            reply.result->error_message.find("task_reached=0") != std::string::npos &&
+            reply.result->error_message.find("measured body_link missed final tilt") != std::string::npos,
+            "body not at angle but hands at goal: " + reply.result->error_message);
+  } else if (backend.scenario=="leader_slip") {
+    require(!reply.result->success && backend.canceled_children>0,"missed measured follower slip");
+  } else {
+    require(reply.result->success && reply.code==rclcpp_action::ResultCode::SUCCEEDED,reply.result->error_message);
+    require(backend.dispatches==(goal.arm_id<=1 ? 1 : 2),"incorrect lower-body dispatch");
+    require(reply.result->left_final_distance_error_m<.003 && reply.result->right_final_distance_error_m<.003,
+            "leader or follower missed its measured goal");
+    if (goal.constrain_final_body_tilt) {
+      Eigen::Isometry3d body;
+      require(backend.model->getFramePoseAtConfiguration("base_link", "body_link", backend.q, body), "body FK");
+      const Eigen::Vector3d expected = Eigen::AngleAxisd(goal.final_body_tilt_deg * M_PI / 180.0,
+          Eigen::Vector3d::UnitY()) * Eigen::Vector3d::UnitZ();
+      const Eigen::Vector3d axis = body.rotation().col(2);
+      const double error = std::atan2(axis.cross(expected).norm(), axis.dot(expected));
+      require(error <= .002, "wrong body direction at end of rigid MoveP");
+      std::cout << "Final tilt " << backend.scenario << " target_deg=" << goal.final_body_tilt_deg
+                << " axis_error_deg=" << error * 180 / M_PI
+                << " left_tcp_error_m=" << reply.result->left_final_distance_error_m
+                << " right_tcp_error_m=" << reply.result->right_final_distance_error_m << std::endl;
+    }
+  }
+  std::cout<<"PASS MoveP "<<backend.scenario<<" dispatches="<<backend.dispatches<<" "<<reply.result->error_message<<std::endl;
+}
+
 int main(int argc,char** argv) try {
   require(argc==2,"expected repository path");
   const std::string repo=argv[1];
   auto model=std::make_shared<MiracleMAlgo>(repo+"/src/onecube_robot_description/urdf/onecube_robot_description.urdf",repo+"/src");
   model->setCollisionCheckMode(0);
-  RigidFixture fixture(*model);
-  const auto initial=fixture.start;
+  RigidFixture fixture(*model,repo);
+  auto initial=fixture.start;
+  const auto& joints=model->getModel();
+  initial[joints.joints[joints.getJointId("Joint2_R")].idx_q()]+=.1;
   rclcpp::init(0,nullptr);
+  for (const std::vector<double>& invalid : std::vector<std::vector<double>>{
+           {0.1, 0.1, 0.1}, {0.1, -0.1, 0.1, 0.2},
+           {0.1, 0.1, std::numeric_limits<double>::quiet_NaN(), 0.2}}) {
+    rclcpp::NodeOptions options;
+    options.append_parameter_override("wbc_rigid_leader_lower_body_weights", invalid);
+    auto node = std::make_shared<rclcpp::Node>("invalid_rigid_leg_weights", options);
+    bool rejected = false;
+    try {
+      WholeBodyModule whole(node, model, nullptr, nullptr, "base_link", fixture.left_tool, fixture.right_tool);
+    } catch (const std::invalid_argument& e) {
+      rejected = std::string(e.what()).find("wbc_rigid_leader_lower_body_weights") != std::string::npos;
+    }
+    require(rejected, "invalid rigid leader leg/waist weights accepted");
+  }
   unsigned cases=0;
-  for(const std::string scenario:{"success","head_busy","stale_start","missing_start","moving_start","prepare_failure","start_changed","child_failure","arm_failure","grasp_violation","head_moved","stale_runtime","cancel","not_at_target","not_stopped"}) {
-    auto node=std::make_shared<rclcpp::Node>("leg_rigid_offline_"+scenario);
+  for(const std::string scenario:{"success","head_busy","stale_start","missing_start","moving_start","prepare_failure","start_changed","child_failure","arm_failure","grasp_violation","head_moved","stale_runtime","cancel","not_at_target","not_stopped",
+      "leader_0","leader_1","leader_5","leader_6","leader_tilt","leader_slip","leader_hold",
+      "leader_5_upright","leader_6_forward","leader_5_backward","leader_6_waist_only","leader_6_measured_tilt"}) {
+    rclcpp::NodeOptions options;
+    if (scenario == "leader_6_forward") {
+      options.append_parameter_override("wbc_rigid_leader_lower_body_weights",
+                                        std::vector<double>{0.8, 0.0725, 0.0725, 3.0});
+    }
+    auto node=std::make_shared<rclcpp::Node>("leg_rigid_offline_"+scenario, options);
     auto backend=std::make_shared<FakeLegBackend>(model,node,initial,scenario);
+    if (scenario == "leader_5_upright")
+      backend->q[backend->index("leg_joint3")] += 4 * M_PI / 180.0;
     auto safety=std::make_shared<MotionSafety>();
     const auto& pm=model->getModel();
     for(unsigned channel=0;channel<4;++channel) {
@@ -130,7 +246,14 @@ int main(int argc,char** argv) try {
     }
     installMotionSafety(safety);safety->start();
     std::this_thread::sleep_for(std::chrono::milliseconds(150));
-    WholeBodyModule whole(node,model,nullptr,nullptr,"base_link",fixture.left_tool,fixture.right_tool,backend);
+    WholeBodyModule whole(node,model,nullptr,nullptr,scenario.rfind("leader_6",0)==0 ? "body_link" : "base_link",fixture.left_tool,fixture.right_tool,backend);
+    if (scenario.rfind("leader_",0)==0) {
+      if (scenario=="leader_slip") backend->leader_id=0; // Joint2_R fault is on the follower.
+      else if (scenario=="leader_tilt" || scenario=="leader_hold") backend->leader_id=1;
+      else backend->leader_id=std::stoi(scenario.substr(7));
+      exerciseLeaderAction(whole,*backend,fixture);
+      safety->stop();installMotionSafety(nullptr);++cases;continue;
+    }
     auto server=rclcpp_action::create_server<MoveJoints>(node,"/offline_leg_rigid",
       [](const auto&,auto){return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;},
       [](auto){return rclcpp_action::CancelResponse::ACCEPT;},
@@ -171,5 +294,5 @@ int main(int argc,char** argv) try {
       clean();++cases;
     } catch(...) {clean();throw;}
   }
-  rclcpp::shutdown();std::cout<<"TOTAL "<<cases<<" LEG Action cases PASS; simulated feedback only\n";return 0;
+  rclcpp::shutdown();std::cout<<"TOTAL "<<cases<<" rigid Action cases PASS; simulated feedback only\n";return 0;
 } catch(const std::exception& e) {std::cerr<<"FAIL "<<e.what()<<'\n';if(rclcpp::ok()) rclcpp::shutdown();return 1;}

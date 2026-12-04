@@ -9,8 +9,8 @@ ds485_node:
     trace_hex: false
     left:
       safety:
-        limits_verified: true 
-        interpolation_verified: true 
+        limits_verified: true
+        interpolation_verified: true
         control_mode: 1
         control_frequency_hz: 25
         feedback_frequency_hz: 25

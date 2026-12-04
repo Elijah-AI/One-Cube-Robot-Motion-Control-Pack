@@ -68,10 +68,6 @@
 // 一帧最大长度（LEN 为 1 字节，总长 = LEN + 4）
 #define DS485_FRAME_MAX 256
 
-// ID：单个舵机 0~250；254 为广播，广播帧不应答
-#define DS485_ID_MAX       250
-#define DS485_ID_BROADCAST 254
-
 namespace ds485
 {
 
@@ -89,19 +85,6 @@ void PutI16(uint8_t *p, int16_t value);
  */
 int BuildFrame(uint8_t id, uint8_t cmd, uint8_t addr,
                const uint8_t *payload, int payload_len, uint8_t *out);
-
-// 协议第 19 页 4.2 节：0x83 多 ID 写只开放 0x64 0x65 0x66 0x68 0x6E 0x6F
-bool MultiWriteAddress(uint8_t addr);
-
-/**
- * @brief 组装 0x83 多 ID 写的参数序列：[每台数据字节数][ID1][数据1][ID2][数据2]...
- *        整帧以广播 ID 254 发出，各舵机收到同一帧后同时执行，均不应答。
- * @param ids    目标 ID，0~250
- * @param data   按 ids 顺序连续存放，每台 width 字节（小端）
- * @param out    至少 DS485_FRAME_MAX 字节
- * @return 参数序列长度；参数非法或整帧超过 256 字节返回 0
- */
-int BuildMultiWritePayload(const uint8_t *ids, int count, const uint8_t *data, int width, uint8_t *out);
 
 // 把状态字节中的故障位写成中文，例如 "过流保护、堵转/过载保护"；无故障返回 "无故障"
 std::string FaultText(uint8_t state);

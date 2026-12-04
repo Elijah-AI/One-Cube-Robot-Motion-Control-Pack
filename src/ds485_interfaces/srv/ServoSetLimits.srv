@@ -3,7 +3,6 @@ uint8 side
 int32 pwm_limit       # 0x5B，0~1000（协议中的“扭矩”）
 int32 speed_limit     # 0x5D，度/秒（未实机验证）
 int32 current_limit   # 0x5C，毫安（未实机验证）
-int16 servo_id -1     # 本侧舵机 ID；-1 为本侧全部舵机
 ---
 bool success
 string message

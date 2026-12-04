@@ -12,30 +12,16 @@ ds485_node:
 
     # ---------------- 左夹爪 ----------------
     left:
-      enabled: false
+      enabled: true
       # 总线：marvin = 机械臂末端透传；serial = USB-485 串口（台架调试）
       port_type: "marvin"
       arm: "A"                   # A = 左臂
       channel: 2                 # 末端通道：1 CANFD，2 COM1，3 COM2（舵机接在 COM1）
       serial_device: "/dev/ttyUSB0"   # 仅 port_type=serial 时使用
       serial_baud: 115200
-      # 本侧从站（同一总线）。二选一：
-      #   servo_ids: [1, 2]               明确列出 ID
-      #   servo_count: 2 + servo_id: 1    从 servo_id 起连续编号
-      # 都不写时为 servo_id 单台。position 模式每侧只支持 1 台；多台须 control:=torque。
-      # 不要写成空列表 []，ROS 参数文件无法推断空数组类型；单台时删去 servo_ids 行。
-      servo_id: 1
-      servo_ids: [1, 2]
-      servo_directions: [-1, 1]   # 每台 PWM 符号；镜像安装的一台填 -1，使同一请求同向夹持
-      # 同一侧同时启动的方式（仅多台生效，单台总是普通写并校验应答）：
-      #   multi_id   0x83 一帧携带各台 PWM，所有舵机同时执行，无应答（默认，最同步）
-      #   staged     0x04 逐台预存后广播 0x84 同时执行，无应答
-      #   sequential 0x03 逐台写入并等应答，相邻舵机相差约一次往返
-      sync_write: "multi_id"
-      start_confirm_ms: 200      # 同步帧无应答：此时间内且至少两轮反馈后须读到每台同向非零 PWM，否则整侧停止
-                                 # multi_id/staged 多台时不小于 50；只有 sequential 可填 0 关闭
-      gap_ms: 10                 # 每次发送前间隔（半双工总线切换时间）；一侧多台时不小于 2
-      timeout_ms: 300            # 单次应答超时
+      servo_id: 1                # 舵机 ID
+      gap_ms: 100                 # 每次发送前间隔（半双工总线切换时间）
+      timeout_ms: 1000            # 单次应答超时
 
       # 0x04=0 时舵机会保存保护参数。启动只写差异。-1 保留字段现值。0x32 沿用舵机配置。
       protection:
@@ -51,7 +37,7 @@ ds485_node:
 
       # 夹爪标定：position 0 对应 open_deg，255 对应 close_deg（当前设备端点；早期 +30° 往返只验证部分行程）
       open_deg: 0.2
-      close_deg: 98.1 
+      close_deg: 98.1
       default_pwm: 1000          # torque=0 时的 PWM 上限 1~1000，1000 = 最大扭矩
       max_speed: 0               # speed=255 对应速度；0 = 舵机速度上限 0x5D（最大速度）
       default_speed: 0           # speed=0 时的速度；0 = 最大速度
@@ -68,12 +54,8 @@ ds485_node:
       serial_device: "/dev/ttyUSB1"
       serial_baud: 115200
       servo_id: 1
-      servo_ids: [1, 2]
-      servo_directions: [-1, 1]
-      sync_write: "multi_id"
-      start_confirm_ms: 200
-      gap_ms: 10
-      timeout_ms: 300
+      gap_ms: 100
+      timeout_ms: 1000
 
       # 右侧阈值尚未实测。可逐项填写，其余字段沿用该侧舵机现值。
       protection:
@@ -88,7 +70,7 @@ ds485_node:
         stall_detect_ms: -1
 
       open_deg: 57.9
-      close_deg: 167.6 
+      close_deg: 167.6
       default_pwm: 1000
       max_speed: 0
       default_speed: 0

@@ -70,9 +70,13 @@ std::vector<int> selectIkRecoveryCpus(std::size_t workers, const std::vector<int
                                     const std::string& sys_root="/sys/devices/system/cpu");
 } // namespace motion_control_pkg::motion
 
+namespace motion_control_pkg::motion { struct SelfCollisionPlan; }
 class MiracleMAlgo;
-// Only the hardware-free broker uses this adapter. It cannot submit motion.
+// Shared planning adapter for the controller and the hardware-free recovery broker.
 struct IkRecoveryAccess {
+  static bool planSelfCollision(MiracleMAlgo& algo, const motion_control_pkg::motion::SelfCollisionPlan& plan,
+                                std::vector<std::vector<double>>& commands, std::string& message);
+  static bool enabled(const MiracleMAlgo& algo);
   static std::string signature(const MiracleMAlgo& algo);
   static Json::Value sdkArmPositionLimits(const MiracleMAlgo& algo);
   static void applySdkArmPositionLimits(MiracleMAlgo& algo, const Json::Value& limits);

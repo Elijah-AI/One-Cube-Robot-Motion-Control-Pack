@@ -1,8 +1,8 @@
+#include "motion_control_pkg/motion/self_collision_recovery.hpp"
 #include "motion_control_pkg/execution/latest_progress.hpp"
 #include "motion_control_pkg/motion/scoped_collision_scene.hpp"
 #include "motion_control_pkg/execution/stream_timing.hpp"
 #include "motion_control_pkg/execution/joint_completion.hpp"
-#include "motion_control_pkg/execution/dual_arm_completion.hpp"
 #include "dual_arm_module.hpp"
 #include "miracle_m_algo.hpp"
 #include "motion_control_pkg/execution/arm_action_utils.hpp"
@@ -16,6 +16,7 @@
 #include "motion_control_pkg/motion/cartesian_line_sampling.hpp"
 #include "motion_control_pkg/motion/pose_space_control.hpp"
 #include "motion_control_pkg/suck/neardi47_gpio.h"
+#include "motion_control_pkg/execution/shutdown_request.hpp"
 
 #include <std_msgs/msg/header.hpp>
 #include <algorithm>
@@ -45,6 +46,16 @@ motion_control_pkg::motion::ScaledMotionLimits scaledModelMotionLimits(
     for (std::size_t j = 0; j < model_limits.size(); ++j)
         result.velocity[j] = std::min(result.velocity[j], speed * model_limits[j]);
     return result;
+}
+
+template <typename Tables>
+std::array<motion_control_pkg::motion::CcsJoint67Table, 2> recoveryWrists(const Tables& bd)
+{
+    std::array<motion_control_pkg::motion::CcsJoint67Table, 2> tables{};
+    for (unsigned arm=0; arm<2; ++arm)
+        for (unsigned row=0; row<4; ++row)
+            std::copy_n(bd[arm][row], 3, tables[arm][row].begin());
+    return tables;
 }
 
 void sleepUntilTimespec(const timespec& timestamp)
@@ -347,6 +358,8 @@ DualArmModule::DualArmModule(
         !std::isfinite(jerk_scale_) || jerk_scale_ <= 0 || jerk_scale_ > 1) {
         throw std::invalid_argument("arm acceleration/jerk scales must be in (0,1]");
     }
+    // 夹爪类型与自制夹爪（德晟舵机）配置
+    load_ds485_gripper_parameters(*shared_node);
     const std::vector<double> joint_stiffness{
         5.0, 5.0, 5.0, 4.0, 3.0, 3.0, 2.0};
     const std::vector<double> joint_damping{
@@ -525,6 +538,7 @@ bool DualArmModule::initialize(std::string& error_message)
         return false;
     }
 
+    if (ds485_bridge_) ds485_bridge_->start();
     init_robot_link_ = true;
     error_message.clear();
     return true;
@@ -606,6 +620,7 @@ DualArmModule::configureGoalControlMode(
 
 DualArmModule::~DualArmModule()
 {
+    if (ds485_bridge_) ds485_bridge_->shutdown();
     // A finished std::thread remains joinable until joined. Stop the persistent
     // cloud subscriber before destroying its node and callback-owned state.
     cloud_spin_running_ = false;
@@ -669,11 +684,11 @@ bool DualArmModule::is_idle(int module_id) const  //根据模块标号返回单�
     }
     else if(module_id == ID_LEFT_TOOL)
     {
-        return !is_executing_left_tool_.load();
+        return !is_executing_left_tool_.load() && (!ds485_bridge_ || !ds485_bridge_->busy(0));
     }
     else if(module_id == ID_RIGHT_TOOL)
     {
-        return !is_executing_right_tool_.load();
+        return !is_executing_right_tool_.load() && (!ds485_bridge_ || !ds485_bridge_->busy(1));
     }
     else
     {
@@ -1311,10 +1326,14 @@ void DualArmModule::execution_loop_move_dual_arm_joints(
     publish_feedback(
         MoveJoints::Feedback::STATUS_WAITING_FOR_COMPLETION,
         95.0F, 95.0F, "waiting for both arms to report low speed");
-    using Completion = motion_control_pkg::execution::DualArmCompletionGuard;
+    using Completion = motion_control_pkg::execution::ArmCompletionGuard;
     const auto completion_started = Completion::Clock::now();
-    Completion completion_guard({left_target.begin(), left_target.end()},
-        {right_target.begin(), right_target.end()}, completion_started, deadline.timePoint());
+    const auto completion_deadline = std::min(deadline.timePoint(), completion_started + std::chrono::seconds(3));
+    std::array<Completion, 2> completion_guards{{
+        Completion({left_target.begin(), left_target.end()}, completion_started, completion_deadline),
+        Completion({right_target.begin(), right_target.end()}, completion_started, completion_deadline)
+    }};
+    std::array<std::optional<std::chrono::steady_clock::time_point>, 2> completed_at;
     while (true) {
         if (goal_handle->is_canceling()) {
             cancel_goal(
@@ -1323,7 +1342,7 @@ void DualArmModule::execution_loop_move_dual_arm_joints(
             return;
         }
         if (deadline.expired()) {
-            abort_goal(completion_guard.timeoutReason(Completion::Clock::now()));
+            abort_goal("MoveJoints completion wait timed out");
             return;
         }
         motion_control_pkg::sdk::DualArmDeviceState completion;
@@ -1350,13 +1369,25 @@ void DualArmModule::execution_loop_move_dual_arm_joints(
         result->right_final_distance_error_rad =
             motion_control_pkg::motion::maximumJointErrorRadians(
             completion.arms[1].joint_position, right_target);
-        std::string error;
-        const auto status = completion_guard.update(completion, now, error);
-        if (status == Completion::Status::Failed) { abort_goal(error); return; }
-        if (status == Completion::Status::Settled) break;
-        std::this_thread::sleep_for(motion_control_pkg::execution::kDualArmControlPeriod);
+        bool all_settled = true;
+        for (std::size_t arm = 0; arm < 2; ++arm) {
+            std::string error;
+            const auto status = completion_guards[arm].update(completion.arms[arm], now, error);
+            if (status == Completion::Status::Failed) { abort_goal(error); return; }
+            if (status == Completion::Status::Settled) {
+                if (!completed_at[arm]) completed_at[arm] = now;
+            } else { completed_at[arm].reset(); all_settled = false; }
+        }
+        if (all_settled) break;
+        if (!completed_at[0] || !completed_at[1]) {
+            std::this_thread::sleep_for(
+                motion_control_pkg::execution::kDualArmControlPeriod);
+        }
     }
-    result->completion_time_skew_sec = completion_guard.completionSkewSeconds();
+    result->completion_time_skew_sec = std::chrono::duration<double>(
+        *completed_at[0] - *completed_at[1]).count();
+    result->completion_time_skew_sec =
+        std::abs(result->completion_time_skew_sec);
     result->final_distance_error = std::max(
         result->left_final_distance_error_rad,
         result->right_final_distance_error_rad);
@@ -1972,12 +2003,14 @@ void DualArmModule::execution_loop_move_dual_arm_pose(
     const Eigen::Isometry3d right_target_tcp =
         motion_control_pkg::kinematics::poseToIsometry(
         effective_right.pose);
-    using Completion = motion_control_pkg::execution::DualArmCompletionGuard;
+    using Completion = motion_control_pkg::execution::ArmCompletionGuard;
     const auto completion_started = Completion::Clock::now();
-    Completion completion_guard(
-        {planned_positions.back().begin(), planned_positions.back().begin() + 7},
-        {planned_positions.back().begin() + 7, planned_positions.back().end()},
-        completion_started, deadline.timePoint());
+    const auto completion_deadline = std::min(deadline.timePoint(), completion_started + std::chrono::seconds(3));
+    std::array<Completion, 2> completion_guards{{
+        Completion({planned_positions.back().begin(), planned_positions.back().begin() + 7}, completion_started, completion_deadline),
+        Completion({planned_positions.back().begin() + 7, planned_positions.back().end()}, completion_started, completion_deadline)
+    }};
+    std::array<std::optional<std::chrono::steady_clock::time_point>, 2> completed_at;
     while (true) {
         if (goal_handle->is_canceling()) {
             cancel_goal(
@@ -1986,7 +2019,7 @@ void DualArmModule::execution_loop_move_dual_arm_pose(
             return;
         }
         if (deadline.expired()) {
-            abort_goal(completion_guard.timeoutReason(Completion::Clock::now()));
+            abort_goal("MovePose completion wait timed out");
             return;
         }
         motion_control_pkg::sdk::DualArmDeviceState completion;
@@ -2043,21 +2076,29 @@ void DualArmModule::execution_loop_move_dual_arm_pose(
             motion_control_pkg::kinematics::poseToIsometry(left_tcp_pose),
             motion_control_pkg::kinematics::poseToIsometry(right_tcp_pose)}};
         const std::array<Eigen::Isometry3d, 2> target_tcp{{left_target_tcp, right_target_tcp}};
-        Completion::TcpErrors tcp_errors;
+        bool all_settled = true;
         for (std::size_t arm = 0; arm < 2; ++arm) {
-            tcp_errors[arm] = {
-                (actual_tcp[arm].translation() - target_tcp[arm].translation()).norm(),
+            std::string error;
+            const auto status = completion_guards[arm].update(completion.arms[arm], now, error,
+                (actual_tcp[arm].translation() - target_tcp[arm].translation()).norm() <=
+                    motion_control_pkg::execution::kGoalTranslationToleranceM &&
                 motion_control_pkg::motion::quaternionAngularDistance(
-                    Eigen::Quaterniond(actual_tcp[arm].rotation()),
-                    Eigen::Quaterniond(target_tcp[arm].rotation()))};
+                    Eigen::Quaterniond(actual_tcp[arm].rotation()), Eigen::Quaterniond(target_tcp[arm].rotation())) <=
+                    motion_control_pkg::execution::kGoalRotationToleranceRad);
+            if (status == Completion::Status::Failed) { abort_goal(error); return; }
+            if (status == Completion::Status::Settled) {
+                if (!completed_at[arm]) completed_at[arm] = now;
+            } else { completed_at[arm].reset(); all_settled = false; }
         }
-        std::string error;
-        const auto status = completion_guard.update(completion, now, error, tcp_errors);
-        if (status == Completion::Status::Failed) { abort_goal(error); return; }
-        if (status == Completion::Status::Settled) break;
-        std::this_thread::sleep_for(motion_control_pkg::execution::kDualArmControlPeriod);
+        if (all_settled) break;
+        if (!completed_at[0] || !completed_at[1]) {
+            std::this_thread::sleep_for(
+                motion_control_pkg::execution::kDualArmControlPeriod);
+        }
     }
-    result->completion_time_skew_sec = completion_guard.completionSkewSeconds();
+    result->completion_time_skew_sec = std::abs(
+        std::chrono::duration<double>(
+        *completed_at[0] - *completed_at[1]).count());
     result->success = true;
     result->error_message.clear();
     update_time();
@@ -2308,9 +2349,28 @@ void DualArmModule::execution_loop_move_joint_impl(
             abort_goal(conversion_error); return;
         }
         try {
-            motion_control_pkg::motion::checkChainCollision(*miracle_algo_, goal->enable_collision_check,
-                channel == motion_control_pkg::sdk::ArmChannel::kLeft ? ID_LEFT_ARM : ID_RIGHT_ARM,
-                planned_positions);
+            if (goal->enable_collision_check == 1) {
+                const bool left = channel == motion_control_pkg::sdk::ArmChannel::kLeft;
+                motion_control_pkg::motion::CollisionModeGuard guard(*miracle_algo_, 1);
+                std::vector<double> start, measured;
+                if (!miracle_algo_->getFullJointState(start) ||
+                    !miracle_algo_->mergeSingleArmJoints(true, start, left_current, measured) ||
+                    !miracle_algo_->mergeSingleArmJoints(false, measured, right_current, start)) {
+                    abort_goal("Missing measured start for MoveJ self-collision planning"); return;
+                }
+                motion_control_pkg::motion::SelfCollisionPlan plan{left, start,
+                    {target_joint.begin(), target_joint.end()}, effective_limits, scaled_limits,
+                    recoveryWrists(bd_), std::nullopt};
+                if (!IkRecoveryAccess::planSelfCollision(*miracle_algo_, plan, planned_positions, conversion_error)) {
+                    if (goal_handle->is_canceling()) cancel_goal("MoveJ recovery canceled");
+                    else abort_goal(conversion_error);
+                    return;
+                }
+            } else {
+                motion_control_pkg::motion::checkChainCollision(*miracle_algo_, goal->enable_collision_check,
+                    channel == motion_control_pkg::sdk::ArmChannel::kLeft ? ID_LEFT_ARM : ID_RIGHT_ARM,
+                    planned_positions);
+            }
         } catch (const std::exception& e) { abort_goal(e.what()); return; }
     }
     const auto trajectory_validation =
@@ -2332,7 +2392,7 @@ void DualArmModule::execution_loop_move_joint_impl(
     update_phase_times();
     planning_active = false;
     publish_feedback(25.0F, std::string(arm_name) +
-        " arm Ruckig trajectory ready");
+        " arm joint trajectory ready");
 
     if (goal_handle->is_canceling()) {
         cancel_goal("MoveJoints goal canceled before command submission");
@@ -2743,7 +2803,23 @@ void DualArmModule::execution_loop_move_pose_impl(
     if (!collision_scene) { abort_goal(conversion_error); return; }
     std::vector<std::vector<double>> via_joint_targets;
     std::vector<Eigen::Isometry3d> via_tcp_targets;
-    if (!goal->enable_move_line) {
+    std::string recovery_planner;
+    if (!goal->enable_move_line && goal->via_poses.empty() &&
+        goal->enable_collision_check == 1 && IkRecoveryAccess::enabled(*miracle_algo_)) {
+        std::vector<double> nominal;
+        const auto ik_started = std::chrono::steady_clock::now();
+        if (!miracle_algo_->solveSingleArmCartesianIk(is_left, full_start_q, root_to_model_end, nominal))
+            nominal.clear();
+        result->ik_time += std::chrono::duration<double>(std::chrono::steady_clock::now()-ik_started).count();
+        motion_control_pkg::motion::SelfCollisionPlan plan{is_left, full_start_q, nominal,
+            effective_limits, scaled_limits, recoveryWrists(bd_), root_to_model_end, model_end_to_tool_tcp};
+        if (!IkRecoveryAccess::planSelfCollision(*miracle_algo_, plan, planned_positions, recovery_planner)) {
+            if (goal_handle->is_canceling()) cancel_goal("MoveP recovery canceled");
+            else abort_goal(recovery_planner);
+            return;
+        }
+        planner_name = recovery_planner.c_str();
+    } else if (!goal->enable_move_line) {
         if (!goal->via_poses.empty()) {
             active_arm_path.push_back(current_arm_q);
             std::vector<double> seed = full_start_q;
@@ -3191,8 +3267,8 @@ bool DualArmModule::start_execution_control_gripper(
     }
 
     std::lock_guard<std::mutex> lock(control_tool_start_mutex_);
-    if ((need_left && is_executing_left_tool_.load()) ||
-        (need_right && is_executing_right_tool_.load()))
+    if ((need_left && !is_idle(ID_LEFT_TOOL)) ||
+        (need_right && !is_idle(ID_RIGHT_TOOL)))
     {
         error_message = "a requested tool is still executing another goal";
         return false;
@@ -3566,6 +3642,12 @@ void DualArmModule::execution_loop_control_suck(
 
 void DualArmModule::execution_loop_control_gripper(std::shared_ptr<GoalHandleControlGripper> goal_handle)
 {
+    // 自制夹爪（德晟舵机）走独立流程，外购 Jodell 夹爪保持原逻辑不变
+    if (gripper_type_ == "ds485") {
+        execution_loop_control_ds485_gripper(goal_handle);
+        return;
+    }
+
     //添加机器人开/合抓逻辑   示例
     const auto goal = goal_handle->get_goal();
     std::atomic<bool> * first_busy_flag = nullptr;
@@ -4199,6 +4281,58 @@ void DualArmModule::control_gripper_result(
         terminal.succeed(result);
     }
 }
+
+// ============================================================================
+// 自制夹爪（德晟串口总线舵机，第五版协议）
+// 协议与换算见 Ds485_Gripper.h；透传方式与 Jodell 相同（左=A 臂，右=B 臂）。
+// ============================================================================
+
+// PWM(0~1000) 换算为 Action 使用的 0~255
+void DualArmModule::load_ds485_gripper_parameters(rclcpp::Node& node)
+{
+    gripper_type_=node.declare_parameter<std::string>("gripper_type","jodell");
+    if (gripper_type_!="jodell" && gripper_type_!="ds485")
+        throw std::invalid_argument("gripper_type must be jodell or ds485");
+    if (gripper_type_!="ds485") return;
+    const std::string path=node.declare_parameter<std::string>(
+        "ds485_gripper_config","/opt/onecube/motion_control/config/ds485_gripper.yaml");
+    const auto strategy=node.declare_parameter<std::string>("ds485_control_strategy","position");
+    if (strategy=="torque") {
+        const std::array<bool,2> tools{
+            node.get_parameter("left_arm_tool").as_string()=="gripper",
+            node.get_parameter("right_arm_tool").as_string()=="gripper"};
+        ds485_bridge_=std::make_unique<motion_control_pkg::gripper::Ds485RosBridge>(
+            node.shared_from_this(),path,tools);
+        return;
+    }
+    if (strategy!="position") throw std::invalid_argument("ds485_control_strategy must be position or torque");
+    ds485_driver::DriverConfig config;
+    std::string error;
+    if (!ds485_driver::LoadGripperConfig(path,config,error))
+        throw std::invalid_argument("DS485 config "+path+": "+error);
+    for (unsigned side=0;side<2;++side) {
+        const std::string tool=node.get_parameter(side==0 ? "left_arm_tool" : "right_arm_tool").as_string();
+        config.sides[side].enabled=config.sides[side].enabled && tool=="gripper";
+    }
+    ds485_bridge_=std::make_unique<motion_control_pkg::gripper::Ds485RosBridge>(
+        node.shared_from_this(),config);
+}
+
+void DualArmModule::execution_loop_control_ds485_gripper(
+    std::shared_ptr<GoalHandleControlGripper> goal_handle)
+{
+    const auto side=goal_handle->get_goal()->gripper_id;
+    auto* first=side==GRIPPER_RIGHT ? &is_executing_right_tool_ : &is_executing_left_tool_;
+    auto* second=side==GRIPPER_BOTH ? &is_executing_right_tool_ : nullptr;
+    motion_control_pkg::execution::ScopedBusyFlagReset busy_reset(first,second);
+    if (ds485_bridge_) ds485_bridge_->runAction(goal_handle);
+    else {
+        auto result=std::make_shared<ControlGripper::Result>();
+        result->success=false;result->error_message="DS485 shared executor is unavailable";
+        goal_handle->abort(result);
+    }
+}
+
 void DualArmModule::heart_beat_cb()
 {
     //每隔一秒发送一次心跳报文

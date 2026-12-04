@@ -22,14 +22,14 @@ template <class F> void Deliver(F send, const rclcpp::Logger &logger)
     }
 }
 } // namespace
-void Ds485Node::State(Side &s, const ServoStatus &v, uint8_t servo_id, const std::string &error, ServoState &m)
+void Ds485Node::State(Side &s, ServoState &m)
 {
+    const auto &v = s.sample;
     m.side = s.index;
-    m.servo_id = servo_id;
     m.online = v.valid;
     m.busy = s.torque.active || s.goal.has_value() || s.control->Monitoring();
     m.calibrated = s.gripper->Config().open_angle != s.gripper->Config().close_angle;
-    m.error = v.valid ? "" : error;
+    m.error = v.valid ? "" : s.last_error;
     m.fault = s.control->Latched() || (v.valid && v.fault);
     if (s.control->Latched())
     {
@@ -80,22 +80,9 @@ void Ds485Node::Publish(Side &s, bool force)
     }
     if (force || transition || (state_rate_hz_ > 0 && now - s.last_state >= 1000. / state_rate_hz_))
     {
-        // 电机模式每台各发一条，用 servo_id 区分；position 模式每侧一台。
-        if (torque_mode_)
-        {
-            for (const auto &motor : s.motors)
-            {
-                ServoState m;
-                State(s, motor.sample, motor.servo->Id(), motor.last_error, m);
-                Deliver([&] { states_->publish(m); }, get_logger());
-            }
-        }
-        else
-        {
-            ServoState m;
-            State(s, s.sample, s.servo->Id(), s.last_error, m);
-            Deliver([&] { states_->publish(m); }, get_logger());
-        }
+        ServoState m;
+        State(s, m);
+        Deliver([&] { states_->publish(m); }, get_logger());
         s.last_state = now;
     }
     if (!force && !transition && now - s.last_health < 1000. / c.cfg.health_frequency_hz)
@@ -103,55 +90,36 @@ void Ds485Node::Publish(Side &s, bool force)
         return;
     }
     s.last_health = now;
-    if (torque_mode_)
-    {
-        for (const auto &m : s.motors)
-        {
-            const bool hot = m.sample.valid && c.cfg.temperature_warning_c > 0 &&
-                             m.sample.temperature >= c.cfg.temperature_warning_c;
-            Health(s, m.sample, m.servo->Id(), m.last_valid_ms, m.last_error, m.stop_confirmed, hot, now);
-        }
-        return;
-    }
-    Health(s, s.sample, s.servo->Id(), s.last_valid_ms, s.last_error, s.stop_confirmed, warning, now);
-}
-
-void Ds485Node::Health(Side &s, const ServoStatus &v, uint8_t servo_id, double last_valid_ms,
-    const std::string &error, bool stop_confirmed, bool warning, double now)
-{
-    const auto &c = *s.control;
-    const auto &stats = s.transactions->Stats();
+    const auto &stats = s.servo->Transactions().Stats();
     GripperHealth h;
     h.side = s.index;
-    h.servo_id = servo_id;
     h.has_command_id = s.last_topic_id.has_value();
     h.command_id = s.last_topic_id.value_or(0);
     h.phase = ds485::Name(c.State());
     h.reason = c.Reason();
     if (torque_mode_)
     {
-        // 阶段和原因按整侧给出；反馈、温度和停止确认按本台给出。
         h.phase = TorquePhase(s);
         h.reason = s.torque.reason;
     }
-    if (!v.valid && !error.empty())
+    if (!s.sample.valid && !s.last_error.empty())
     {
-        h.reason += " " + error;
+        h.reason += " " + s.last_error;
     }
-    h.feedback_valid = v.valid;
-    h.sample_monotonic_ms = last_valid_ms;
-    h.feedback_age_ms = last_valid_ms < 0 ? -1 : now - last_valid_ms;
+    h.feedback_valid = s.sample.valid;
+    h.sample_monotonic_ms = s.last_valid_ms;
+    h.feedback_age_ms = s.last_valid_ms < 0 ? -1 : now - s.last_valid_ms;
     h.command_deg = c.CommandDeg();
     h.temperature_warning = warning;
-    h.stop_confirmed = stop_confirmed;
-    if (v.valid)
+    h.stop_confirmed = s.stop_confirmed;
+    if (s.sample.valid)
     {
-        h.actual_deg = v.angle / 10.;
-        h.error_deg = v.position_error / 10.;
-        h.pwm = v.pwm;
-        h.current_ma = v.current;
-        h.temperature_c = v.temperature;
-        h.voltage_mv = v.voltage;
+        h.actual_deg = s.sample.angle / 10.;
+        h.error_deg = s.sample.position_error / 10.;
+        h.pwm = s.sample.pwm;
+        h.current_ma = s.sample.current;
+        h.temperature_c = s.sample.temperature;
+        h.voltage_mv = s.sample.voltage;
     }
     h.transactions_ok = stats.ok;
     h.transactions_failed = stats.failed;
@@ -253,13 +221,6 @@ template <class Service, class F> void Ds485Node::Maintenance(const std::string 
             return;
         }
         Side &s = sides_[req->side];
-        // servo_id 为 -1 时选本侧第一台（set_limits 为全部）。舵机列表启动后不再变化，可在回调中查找。
-        if (req->servo_id >= 0 && !FindMotor(s, req->servo_id))
-        {
-            res->message = "INVALID_SERVO_ID";
-            send();
-            return;
-        }
         Worker::Work work;
         work.run = [this, &s, op, name, req, res, send]
         {
@@ -352,7 +313,6 @@ void Ds485Node::Routes()
     });
     Maintenance<srv::ServoReadRegister>("read_register", [](Side &s, const auto &q, auto &r)
     {
-        Ds485Servo &servo = *FindMotor(s, q.servo_id)->servo;
         uint8_t data[DS485_FRAME_MAX];
         int n = 0;
         if (q.request.size() > DS485_FRAME_MAX - 7)
@@ -360,10 +320,10 @@ void Ds485Node::Routes()
             r.message = "INVALID_REQUEST";
             return;
         }
-        r.success = servo.ReadReg(q.address, data, q.length, q.request.data(), q.request.size(), &n);
-        r.tx_hex = servo.LastTx();
-        r.rx_hex = servo.LastRx();
-        r.message = r.success ? "ok" : servo.LastError();
+        r.success = s.servo->ReadReg(q.address, data, q.length, q.request.data(), q.request.size(), &n);
+        r.tx_hex = s.servo->LastTx();
+        r.rx_hex = s.servo->LastRx();
+        r.message = r.success ? "ok" : s.servo->LastError();
         if (r.success)
         {
             r.data.assign(data, data + n);
@@ -371,7 +331,6 @@ void Ds485Node::Routes()
     });
     Maintenance<srv::ServoWriteRegister>("write_register", [this](Side &s, const auto &q, auto &r)
     {
-        Ds485Servo &servo = *FindMotor(s, q.servo_id)->servo;
         if (!allow_raw_write_)
         {
             r.message = "RAW_WRITE_DISABLED";
@@ -397,9 +356,9 @@ void Ds485Node::Routes()
                 r.message = "INVALID_LENGTH";
                 return;
             }
-            if (!servo.ReadU8(0x32, &old))
+            if (!s.servo->ReadU8(0x32, &old))
             {
-                r.message = servo.LastError();
+                r.message = s.servo->LastError();
                 return;
             }
             if ((old & ~q.data[0]) != 0 || ((old ^ q.data[0]) & 0xf0) != 0)
@@ -407,16 +366,16 @@ void Ds485Node::Routes()
                 r.message = "PROTECTION_BITS_REQUIRED";
                 return;
             }
-            r.success = servo.WriteU8Check(0x32, q.data[0]);
+            r.success = s.servo->WriteU8Check(0x32, q.data[0]);
         }
         else
         {
-            r.success = servo.WriteReg(q.address, q.data.data(), q.data.size());
+            r.success = s.servo->WriteReg(q.address, q.data.data(), q.data.size());
         }
         s.inventory = false;
-        r.tx_hex = servo.LastTx();
-        r.rx_hex = servo.LastRx();
-        r.message = r.success ? "WRITE_ACCEPTED" : servo.LastError();
+        r.tx_hex = s.servo->LastTx();
+        r.rx_hex = s.servo->LastRx();
+        r.message = r.success ? "WRITE_ACCEPTED" : s.servo->LastError();
     });
     Maintenance<srv::ServoSetLimits>("set_limits", [this](Side &s, const auto &q, auto &r)
     {
@@ -436,59 +395,24 @@ void Ds485Node::Routes()
             return;
         }
         s.inventory = false;
-        // servo_id 为 -1 时同侧全部舵机使用同一组运行时上限，逐台写入并读回，任一台失败即停止。
-        std::vector<Ds485Servo *> targets;
-        if (q.servo_id < 0)
-        {
-            for (auto &m : s.motors)
-            {
-                targets.push_back(m.servo.get());
-            }
-        }
-        else
-        {
-            targets.push_back(FindMotor(s, q.servo_id)->servo.get());
-        }
-        r.success = true;
-        for (auto *servo : targets)
-        {
-            if (!((q.pwm_limit < 0 || servo->SetPwmLimit(q.pwm_limit)) &&
-                    (q.speed_limit < 0 || servo->SetSpeedLimit(q.speed_limit)) &&
-                    (q.current_limit < 0 || servo->SetCurrentLimit(q.current_limit))))
-            {
-                r.success = false;
-                r.message = servo->LastError();
-                break;
-            }
-        }
-        if (r.success)
-        {
-            r.message = "LIMITS_VERIFIED";
-        }
+        r.success = (q.pwm_limit < 0 || s.servo->SetPwmLimit(q.pwm_limit)) &&
+                    (q.speed_limit < 0 || s.servo->SetSpeedLimit(q.speed_limit)) &&
+                    (q.current_limit < 0 || s.servo->SetCurrentLimit(q.current_limit));
+        r.message = r.success ? "LIMITS_VERIFIED" : s.servo->LastError();
     });
-    Maintenance<srv::ServoGetInfo>("get_info", [this](Side &s, const auto &q, auto &r)
+    Maintenance<srv::ServoGetInfo>("get_info", [this](Side &s, const auto &, auto &r)
     {
-        Motor &m = *FindMotor(s, q.servo_id);
         ServoInfo info{};
         r.bus_name = s.port->Name();
-        // position 模式每侧只有一台，反馈沿用 Side::sample；电机模式按台保存。
-        r.success = m.servo->ReadInfo(&info) && (torque_mode_ ? MotorFeedback(m) : Feedback(s));
+        r.success = s.servo->ReadInfo(&info) && Feedback(s);
         if (!r.success)
         {
-            r.message = m.servo->LastError();
+            r.message = s.servo->LastError();
             r.state.side = s.index;
-            r.state.servo_id = m.servo->Id();
             r.state.error = r.message;
             return;
         }
-        if (torque_mode_)
-        {
-            State(s, m.sample, m.servo->Id(), m.last_error, r.state);
-        }
-        else
-        {
-            State(s, s.sample, s.servo->Id(), s.last_error, r.state);
-        }
+        State(s, r.state);
         r.sys_config = info.sys_config;
         r.write_ack = info.write_ack;
         r.min_angle_deg = info.min_angle / 10.;
@@ -557,8 +481,8 @@ void Ds485Node::Routes()
                 r->message = s.torque.reason;
                 if (r->success && q->mode != DS485_SWITCH_BRAKE)
                 {
-                    // 显式释放或锁舵先终止电机输出并恢复原模式，再同时切换整侧并逐台核对开关状态。
-                    r->success = StopMotors(s, q->mode);
+                    // 显式释放或锁舵先终止电机输出并恢复原模式，再核对请求的开关状态。
+                    r->success = StopHardware(s, q->mode);
                     r->message = r->success ? "SWITCH_VERIFIED" : "SWITCH_UNCONFIRMED";
                 }
                 send();

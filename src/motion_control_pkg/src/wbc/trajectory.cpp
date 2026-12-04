@@ -1,4 +1,5 @@
 #include "motion_control_pkg/wbc/trajectory.hpp"
+#include "motion_control_pkg/execution/enable_stationary_velocity.hpp"
 #include "motion_control_pkg/wbc/zmp.hpp"
 #include "motion_control_pkg/motion/jerk_limited_retiming.hpp"
 #include <algorithm>
@@ -67,7 +68,7 @@ ReferenceResult prepareReference(const StaticBalance& balance, const JointSnapsh
         acceleration.size()!=n || jerk.size()!=n) return fail("dynamic reference requires complete explicit q/v and limits");
     model.dynamics(start,std::vector<double>(n,0));
     for (std::size_t j=0;j<n;++j) {
-      if (start.names[j]!=specs[j].name || std::abs(start.velocities[j])>.01)
+      if (start.names[j]!=specs[j].name || std::abs(start.velocities[j]) > motion_control_pkg::execution::stationaryVelocityLimit(start.names[j], 0.01))
         return fail("dynamic reference requires model joint order and resting start");
       if (!std::isfinite(velocity[j]) || velocity[j]<=0 || !std::isfinite(acceleration[j]) || acceleration[j]<=0 ||
           !std::isfinite(jerk[j]) || jerk[j]<=0) return fail("invalid dynamic reference v/a/jerk limits");

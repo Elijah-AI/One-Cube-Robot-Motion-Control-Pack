@@ -1,5 +1,6 @@
 #include "motion_control_pkg/miracle_m_algo.hpp"
 #include "motion_control_pkg/motion/ik_recovery_transport.hpp"
+#include "rigid_grasp_fixture.hpp"
 #include <rcutils/logging.h>
 #include <atomic>
 #include <filesystem>
@@ -107,6 +108,35 @@ int main(int argc,char** argv) try {
   check(algo.solveWholeBodyIK(waist_start,pose(waist["left_goal_column_major"]),std::nullopt,result,{1.,1.,1.,.2},0.,.000001,1,true,true),"waist-only recovery");
   for(const auto name:{"leg_joint1","leg_joint2","leg_joint3"}){auto j=algo.getModel().joints[algo.getModel().getJointId(name)].idx_q();check(result[j]==waist_start[j],"waist-only frozen leg");}
   std::cout<<"PASS octree snapshot, whole-body and waist-only recovery\n";
+
+  // Build both target poses and the requested tilt from a reachable configuration.
+  // The calibrated model includes a small lateral component in the body axis.
+  RigidFixture grasp(algo,root);
+  auto target_q = grasp.start;
+  const auto& model = algo.getModel();
+  target_q[model.joints[model.getJointId("leg_joint3")].idx_q()] += .04;
+  check(algo.isFullQValid(algo.toEigenConfig(target_q)), "worker tilt fixture in collision");
+  Pose left_end, right_end, target_body;
+  check(algo.getFramePoseAtConfiguration("base_link", "gripper_base_l_link", target_q, left_end) &&
+        algo.getFramePoseAtConfiguration("base_link", "gripper_base_r_link", target_q, right_end) &&
+        algo.getFramePoseAtConfiguration("base_link", "body_link", target_q, target_body), "worker fixture FK");
+  const Eigen::Vector3d target_z = target_body.rotation().col(2);
+  const double wanted = std::atan2(target_z.x(), target_z.z());
+  check(std::abs(target_z.y()) < .002, "worker fixture outside final tilt tolerance");
+  const auto recovered_before = algo.ikRecoveryStats().successes;
+  // Use the rigid MoveP endpoint solve, forcing its primary budget to expire.
+  const bool tilt_solved = algo.solveWholeBodyIK(algo.toEigenConfig(grasp.start), left_end,
+      right_end, result, {1., 1., 1., .2}, 0., .000001, 1, false, false, false, wanted);
+  check(tilt_solved, "constrained whole-body recovery: " + algo.ikRecoveryStats().status);
+  check(algo.ikRecoveryStats().successes == recovered_before + 1, "expected worker solution");
+  check(algo.isFullQValid(result), "recovered tilt solution in collision");
+  const std::vector<double> recovered(result.data(), result.data()+result.size());
+  Pose measured;
+  check(algo.getFramePoseAtConfiguration("base_link", "body_link", recovered, measured), "recovered body FK");
+  const Eigen::Vector3d desired(std::sin(wanted), 0, std::cos(wanted));
+  const Eigen::Vector3d z = measured.rotation().col(2);
+  check(std::atan2(z.cross(desired).norm(), z.dot(desired)) <= .002, "worker lost final tilt");
+  std::cout << "PASS forced worker recovery with both TCPs and final body tilt\n";
 
   Pose unreachable=whole_goal;unreachable.translation().x()+=10.;
   std::atomic<bool> cancel{false};std::thread trigger([&]{std::this_thread::sleep_for(std::chrono::milliseconds(80));cancel=true;});

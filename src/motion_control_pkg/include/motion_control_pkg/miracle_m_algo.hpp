@@ -455,7 +455,7 @@ public:
         std::size_t max_seed_attempts = 10U,
         bool enable_collision_avoidance = true,
         bool waist_only = false,
-        bool continuous_path = false);
+        bool continuous_path = false, std::optional<double> final_tilt_rad = std::nullopt);
     bool mergeSingleArmJoints(bool is_left, const std::vector<double>& reference,
                               const std::vector<double>& arm, std::vector<double>& full) const;
     bool extractSingleArmJoints(bool is_left,
@@ -820,13 +820,13 @@ private:
         const std::optional<Eigen::Isometry3d>& right,
         Eigen::VectorXd& result, int mode, bool whole,
         const std::array<double,4>& weights, bool collision, bool waist,
-        pinocchio::Data& data, const PlanningStop& stop = {});
+        pinocchio::Data& data, const PlanningStop& stop = {}, std::optional<double> final_tilt_rad = std::nullopt);
     bool solveWholeBodyIKPrimary(const Eigen::VectorXd& q_init,
         const std::optional<Eigen::Isometry3d>& left_goal,
         const std::optional<Eigen::Isometry3d>& right_goal,
         Eigen::VectorXd& q_res, const std::array<double,4>& leg_weights,
         double legacy_body_pitch_limit_rad, double timeout_seconds,
-        std::size_t max_seed_attempts, bool enable_collision_avoidance, bool waist_only);
+        std::size_t max_seed_attempts, bool enable_collision_avoidance, bool waist_only, std::optional<double> final_tilt_rad);
     struct SingleArmIkWorkspace
     {
         Eigen::MatrixXd jacobian;
@@ -848,7 +848,7 @@ private:
         const std::array<double, 4>& leg_weights,
         std::chrono::steady_clock::time_point deadline,
         bool enable_collision_avoidance,
-        bool waist_only);
+        bool waist_only, std::optional<double> final_tilt_rad);
 
     // Helper to create OMPL setup dynamically based on active joints
     std::shared_ptr<ompl::geometric::SimpleSetup> createPlannerSetup(const std::vector<size_t>& active_indices, 

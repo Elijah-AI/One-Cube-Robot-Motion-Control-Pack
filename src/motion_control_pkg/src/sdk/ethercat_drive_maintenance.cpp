@@ -34,7 +34,7 @@ bool EthercatDriveMaintenance::read(std::vector<DriveAxis>& axes,std::string& de
     const bool fault=f.error!=0 || (f.status & 8U)!=0;
     const bool fault_state=(f.status & 0x006fU)==0x0008U;
     axes.push_back({f.position,f.velocity,f.sequence,acquired,disabled(f.status),fault,
-                   disabled(f.status) || fault_state,false});
+                   disabled(f.status) || fault_state,false,true});
     out << " alias=" << id+1 << " status=0x" << std::hex << f.status
         << " error=0x" << f.error << std::dec << " frame=" << f.sequence
         << " position_rad=" << f.position << " velocity_rad_s=" << f.velocity
@@ -106,7 +106,7 @@ EthercatDriveMaintenance::WriteTicket EthercatDriveMaintenance::update(
       safe=safe && static_cast<std::size_t>(id)<frames.size();
       if (!safe) break;
       const auto& f=frames[id];
-      safe=frameValid(f,now) && std::abs(f.velocity)<=.01 &&
+      safe=frameValid(f,now) && std::abs(f.velocity)<=execution::kBodyStationaryVelocity &&
           (disabled(f.status) || (f.status & 0x006fU)==0x0008U);
     }
     if (!safe) { reset_failed_=true; reset=false; }

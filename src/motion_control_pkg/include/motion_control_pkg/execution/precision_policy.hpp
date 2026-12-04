@@ -1,4 +1,5 @@
 #pragma once
+#include "motion_control_pkg/execution/enable_stationary_velocity.hpp"
 
 #include <cmath>
 #include <stdexcept>
@@ -23,7 +24,7 @@ struct JointCompletionOptions {
 };
 
 struct PrecisionPolicy {
-  JointCompletionOptions completion{.002, .01, .2, 1.5, .0002};
+  JointCompletionOptions completion{.002, kBodyStationaryVelocity, .2, 1.5, .0002};
   double completion_timeout{5.0};
   bool approach_enabled{true};
   double approach_distance{.03};
@@ -50,6 +51,7 @@ inline PrecisionPolicy actionPrecisionPolicy(const PrecisionPolicy& configured,
   PrecisionPolicy selected;
   selected.completion = JointCompletionOptions{};
   selected.completion.position_tolerance = 0.02;
+  selected.completion.velocity_tolerance = kBodyStationaryVelocity;
   selected.completion_timeout = configured.completion_timeout;
   selected.approach_enabled = false;
   return selected;

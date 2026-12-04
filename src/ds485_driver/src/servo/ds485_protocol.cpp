@@ -75,38 +75,6 @@ int BuildFrame(uint8_t id, uint8_t cmd, uint8_t addr,
     return 7 + payload_len;
 }
 
-bool MultiWriteAddress(uint8_t addr)
-{
-    return addr == 0x64 || addr == 0x65 || addr == 0x66 || addr == 0x68 || addr == 0x6E || addr == 0x6F;
-}
-
-int BuildMultiWritePayload(const uint8_t *ids, int count, const uint8_t *data, int width, uint8_t *out)
-{
-    if (!ids || !data || !out || count < 1 || width < 1 || width > 0xFF)
-    {
-        return 0;
-    }
-    // 整帧 = 帧头2 + ID1 + 长度1 + 功能1 + 地址1 + 参数 + 校验1
-    const int size = 1 + count * (1 + width);
-    if (size > DS485_FRAME_MAX - 7)
-    {
-        return 0;
-    }
-    out[0] = static_cast<uint8_t>(width);
-    int at = 1;
-    for (int i = 0; i < count; i++)
-    {
-        if (ids[i] > DS485_ID_MAX)
-        {
-            return 0;
-        }
-        out[at++] = ids[i];
-        memcpy(out + at, data + i * width, width);
-        at += width;
-    }
-    return at;
-}
-
 std::string FaultText(uint8_t state)
 {
     // 下标即状态字节中的位号

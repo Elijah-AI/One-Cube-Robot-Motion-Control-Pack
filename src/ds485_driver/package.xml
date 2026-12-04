@@ -11,6 +11,7 @@
 
   <depend>rclcpp</depend>
   <depend>std_srvs</depend>
+  <depend>yaml-cpp</depend>
   <depend>rcutils</depend>
   <depend>ds485_interfaces</depend>
 

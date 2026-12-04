@@ -55,6 +55,7 @@ public:
                                bool use_right, bool before_dispatch, std::string& error) const;
 private:
     motion_control_pkg::execution::PrecisionPolicy leg_precision_policy_;
+    std::array<double, 4> rigid_leader_lower_body_weights_;
     bool dynamic_zmp_enabled_{false};
     motion_control_pkg::wbc::ReferenceOptions reference_options_;
     std::unique_ptr<motion_control_pkg::wbc::WholeBodyState> balance_state_;
@@ -62,8 +63,8 @@ private:
     double balance_age_{.15}, balance_skew_{.06};
     template<class Action> void start_execution(std::shared_ptr<rclcpp_action::ServerGoalHandle<Action>> goal_handle);
     template<class Action> void execution_loop(std::shared_ptr<rclcpp_action::ServerGoalHandle<Action>> goal_handle);
-    bool read_leg_compensation_state(std::vector<double>& q,std::string& error,
-                                    const std::vector<double>* expected_start=nullptr) const;
+    bool read_rigid_start_state(std::vector<double>& q, std::string& error, bool hold_head,
+                                const std::vector<double>* expected_start=nullptr) const;
 
     bool normalize_target(
         const geometry_msgs::msg::PoseStamped& input,

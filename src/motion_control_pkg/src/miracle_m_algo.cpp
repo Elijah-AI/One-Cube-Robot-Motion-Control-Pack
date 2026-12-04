@@ -34,6 +34,7 @@
 */
 
 #include "miracle_m_algo.hpp"
+#include "motion_control_pkg/motion/leg_body_motion.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
@@ -47,7 +48,6 @@
 #include <pinocchio/algorithm/geometry.hpp>
 #include <pinocchio/algorithm/joint-configuration.hpp>
 #include <pinocchio/collision/collision.hpp>
-#include "motion_control_pkg/motion/suction_collision_pairs.hpp"
 #include <pinocchio/collision/distance.hpp>
 #include <coal/collision.h>
 #include <coal/shape/geometric_shapes.h>
@@ -340,11 +340,8 @@ void MiracleMAlgo::setupInternalCollisionPairs() {
     
     int added_pairs = 0;
     
-    // Keep the existing body/gripper policy and add rigid suction geometry when present.
-    auto configured_pairs = collision_pairs;
-    const auto suction_pairs = motion_control_pkg::motion::suctionCollisionPairs();
-    configured_pairs.insert(configured_pairs.end(), suction_pairs.begin(), suction_pairs.end());
-    for (const auto& pair : configured_pairs) {
+    // Add internal collision pairs
+    for (const auto& pair : collision_pairs) {
         // Pinocchio might append "_0" or "_1" or "_2" if there are multiple meshes per link.
         // Also it uses the mesh name from the URDF which might not be exactly the link name.
         // Let's iterate over all geometry objects to find a match by substring instead.
@@ -1780,7 +1777,7 @@ bool MiracleMAlgo::solveWholeBodyIKOnce(
     const std::array<double, 4>& leg_weights,
     std::chrono::steady_clock::time_point deadline,
     bool enable_collision_avoidance,
-    bool waist_only)
+    bool waist_only, std::optional<double> final_tilt_rad)
 {
     // pinocchio 工作区(Data/GeometryData)非线程安全，且与 FK/碰撞回调共享，
     // 必须通过可重入锁串行访问。
@@ -1834,7 +1831,16 @@ bool MiracleMAlgo::solveWholeBodyIKOnce(
         goals.push_back({right_ee_frame_id_,
                          pinocchio::SE3(right_goal->rotation(), right_goal->translation())});
     const int n_ee = static_cast<int>(goals.size());
-    const int n_task = 6 * n_ee;  // 任务空间维度
+    const int n_task = 6 * n_ee + (final_tilt_rad ? 3 : 0);
+    pinocchio::FrameIndex body_frame = 0, base_frame = 0;
+    Eigen::Vector3d target_axis_base;
+    if (final_tilt_rad) {
+        body_frame = model_.getFrameId("body_link");
+        base_frame = model_.getFrameId("base_link");
+        if (!std::isfinite(*final_tilt_rad) || body_frame >= model_.frames.size() ||
+            base_frame >= model_.frames.size()) return false;
+        target_axis_base = motion_control_pkg::motion::bodyTiltDirection(*final_tilt_rad);
+    }
 
     // --- 活动速度索引 -> 关节(q)索引及位置限位的映射 ---
     std::vector<int> active_q(n_active);
@@ -1854,8 +1860,8 @@ bool MiracleMAlgo::solveWholeBodyIKOnce(
     }
 
     // --- 姿态正则权重(对角) ---
-    // 手臂小权重(自由运动)、腿部按 leg_weights(大权重,保持原位)。
-    const double arm_reg = 5.0e-2;  // 用户指定: 0.05 (5:1 leg:arm 比值)
+    // 对单步关节位移加权；同等任务误差下，权重较小的关节更容易参与运动。
+    const double arm_reg = 5.0e-2;
     Eigen::VectorXd W = Eigen::VectorXd::Zero(n_active);
     for (int j = 0; j < n_active; ++j) {
         bool is_leg = false;
@@ -1924,6 +1930,21 @@ bool MiracleMAlgo::solveWholeBodyIKOnce(
             // 抽取活动速度列，组成活动雅可比
             for (int j = 0; j < n_active; ++j)
                 J_full.block(6 * e, j, 6, 1) = J_ee.col(active_v[j]);
+        }
+
+        bool tilt_reached = true;
+        if (final_tilt_rad) {
+            // Both hand frames and the direction of body +Z share the same QP.
+            // base_link is fixed in this fixed-base model. Yaw remains free.
+            const Eigen::Vector3d desired = data_->oMf[base_frame].rotation() * target_axis_base;
+            const Eigen::Vector3d axis = data_->oMf[body_frame].rotation().col(2);
+            tilt_reached = motion_control_pkg::motion::bodyTiltErrorRad(axis, desired) <=
+                motion_control_pkg::motion::kFinalBodyTiltPlanningToleranceRad;
+            err.tail<3>() = desired - axis;
+            J_ee.setZero();
+            pinocchio::getFrameJacobian(model_, *data_, body_frame, pinocchio::LOCAL_WORLD_ALIGNED, J_ee);
+            for (int j = 0; j < n_active; ++j)
+                J_full.col(j).tail<3>() = J_ee.col(active_v[j]).tail<3>().cross(axis);
         }
 
         // if (iter == 0) {
@@ -1998,7 +2019,7 @@ bool MiracleMAlgo::solveWholeBodyIKOnce(
         }
 
         if (!isStaticBalanceValid(q)) return false;
-        if (err.norm() < eps) { success = true; break; }
+        if (err.head(6 * n_ee).norm() < eps && tilt_reached) { success = true; break; }
 
         // 3) 更新几何体位姿并计算自碰撞距离(若启用)
         //    仅对距离 < d_safe 的碰撞对构造不等式约束，保证 QP 规模精简。
@@ -2331,7 +2352,7 @@ bool MiracleMAlgo::solveWholeBodyIKPrimary(
     double timeout_seconds,
     std::size_t max_seed_attempts,
     bool enable_collision_avoidance,
-    bool waist_only)
+    bool waist_only, std::optional<double> final_tilt_rad)
 {
     // Retain the public call signature for existing callers, but never impose
     // a non-URDF torso angle cap, even if an old caller still supplies 30 deg.
@@ -2373,7 +2394,7 @@ bool MiracleMAlgo::solveWholeBodyIKPrimary(
     // 种子 0：初始关节状态
     if (solveWholeBodyIKOnce(q_init, left_goal, right_goal, q_res,
                              leg_weights,
-                             deadline, enable_collision_avoidance, waist_only)) {
+                             deadline, enable_collision_avoidance, waist_only, final_tilt_rad)) {
         return true;
     }
 
@@ -2434,7 +2455,7 @@ bool MiracleMAlgo::solveWholeBodyIKPrimary(
         }
         if (solveWholeBodyIKOnce(seed, left_goal, right_goal, q_res,
                                 leg_weights,
-                                deadline, enable_collision_avoidance, waist_only)) {
+                                deadline, enable_collision_avoidance, waist_only, final_tilt_rad)) {
             return true;
         }
     }

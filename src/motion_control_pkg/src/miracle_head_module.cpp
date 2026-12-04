@@ -1,4 +1,5 @@
 #include "motion_control_pkg/execution/latest_progress.hpp"
+#include "motion_control_pkg/execution/enable_stationary_velocity.hpp"
 #include "motion_control_pkg/execution/precision_parameters.hpp"
 #include "motion_control_pkg/motion/precision_approach.hpp"
 #include "motion_control_pkg/execution/motion_safety.hpp"
@@ -534,7 +535,7 @@ namespace miracle {
             if (!motion_control_pkg::execution::readEthercatChainFeedback(m_bus_manager, m_jointID, measured, measured_error))
                 throw std::runtime_error(measured_error);
             if (std::any_of(measured.velocity.begin(), measured.velocity.end(), [](double v) {
-                    return std::abs(v) > motion_control_pkg::execution::kGoalVelocityToleranceRadSec; }))
+                    return std::abs(v) > motion_control_pkg::execution::kBodyStationaryVelocity; }))
                 throw std::runtime_error("Joint chain must be stationary before MoveJ");
             joint_cur_pos = measured.position;
             joint_cur_vel.assign(joint_cur_pos.size(), 0.0);

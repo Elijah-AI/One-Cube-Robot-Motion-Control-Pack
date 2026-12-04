@@ -1,9 +1,11 @@
 # ylf_wbc 运控指令与参数完整说明
 
-2026-12-02 双臂规划限位在每个关节的控制器标称上下限各预留 1.5°。SDK 配置和 URDF 均直接记录预留后的角度：
-J1/J3/J5 为 ±168.5°，J2 为 ±118.5°，J4 为 −143.5°～+58.5°，J6 为 ±58.5°，J7 为 ±88.5°。
-SDK `LOADMvCfg` 读取的 PNVA 同步至规划模型、安全监控、WBC 状态模型和 IK 重解子进程。
-J6、J7 还需同时满足 CCS 耦合包络。例如 J6 为 58.5° 时，J7 的绝对值至多约为 50.54°。
+2026-11-19，GX12-02（`it@192.168.10.29`）支持按实测起姿搬框。腰腿 MoveJ 与单目标主从 MoveP 保持料框起始倾角，标准启动默认关闭静态 COM。DS485 双夹爪默认按位置控制，使用 `ds485_control_strategy:=torque` 可选择恒定 PWM。[刚性搬框指令](#46-按起始抓姿搬框) · [双夹爪调用与制动](#511-恒定-pwm)
+
+2026-11-13 合并版：双臂位置限位统一使用 SDK 配置，并保留示教/清错恢复修补。
+SDK `LOADMvCfg` 读取的 PNVA 同步至规划模型、安全监控、WBC 状态模型和 IK 重解子进程；
+双臂位置范围不再被 URDF 的旧 ±170°收窄。按 Marvin M6-CCS 手册范围，J1/J3/J5 为 ±178°，
+J2 为 ±120°，J4 为 −145°～+60°，J6 为 ±60°，J7 为 ±90°。
 启动日志逐轴输出 `Arm position limit source=SDK`，IK worker 在接收相同限位后验证模型签名。
 URDF 几何、头部及腿腰范围、既有速度/加速度/jerk 和 J6/J7 耦合检查沿用原规则。
 
@@ -19,10 +21,12 @@ URDF 几何、头部及腿腰范围、既有速度/加速度/jerk 和 J6/J7 耦�
 
 ros2 service call /Control/reset_motion_fault std_srvs/srv/Trigger '{}'
 
-更新日期：2026-11-04。范围：当前本地 `ylf_wbc/src/motion_control_pkg` 的实际 ROS 入口、`com_interfaces` 的运控 Action、对应的任务 YAML 适配和只读 WBC observer。运行机器必须使用同版本接口与二进制；本文区分本地源码默认值与 本次核对的 x86 `it@192.168.10.18:/home/it/ylf_wbc` 源码与配置；每次上传、编译、安装、重启和实机验收仍须分别核对，不能由文档日期推定运行版本。
+2026-11-04 历史记录。范围：当前本地 `ylf_wbc/src/motion_control_pkg` 的实际 ROS 入口、`com_interfaces` 的运控 Action、对应的任务 YAML 适配和只读 WBC observer。运行机器必须使用同版本接口与二进制；本文区分本地源码默认值与 本次核对的 x86 `it@192.168.10.18:/home/it/ylf_wbc` 源码与配置；每次上传、编译、安装、重启和实机验收仍须分别核对，不能由文档日期推定运行版本。
 
 本次更新重点：
 
+- [天机示教开关](#66-天机示教开关)：默认关闭，复用 `/opt` 工具参数，带物理末端按钮拖动和状态确认。
+- [整机清错恢复](#67-整机清错恢复)：覆盖双臂、腰腿和头部，可选仅清错或恢复使能。
 - [手臂与身体跟踪误差保护开关](#65-手臂与身体跟踪误差保护开关)：`arm_error`、`body_error` 独立配置，启动均默认关闭；单纯跟踪超限后等待静止及旧线程退出，再解除拦截。
 - [六轴开机清错与 x86 安装](#24-六轴开机清错与-x86-安装)：启动清错由 27–30 扩展为 27–32，补入两个头部从站；仅在 OP/PDO 稳定后复位，再保持去使能等待正常使能。
 - [身体运动的反馈快照](#111-身体运动反馈快照与采样前进)：身体倾角、升降读取仍新鲜的同一设备帧时，不再消耗 WBC 发布者的采样前进记录；设备采集时间与停止/到位的新帧要求保持有效。
@@ -66,7 +70,9 @@ ros2 service call /Control/reset_motion_fault std_srvs/srv/Trigger '{}'
 | 手臂跟踪误差开关 | `/Control/arm_error` | `rcl_interfaces/srv/SetParametersAtomically` | 双臂共用，默认关闭；由 `arm_error` 原子配置 rad 限制，见第 6.5 节 |
 | 身体跟踪误差开关 | `/Control/body_error` | `rcl_interfaces/srv/SetParametersAtomically` | 腿、腰、头共用，默认关闭；由 `body_error` 原子配置 rad 限制，见第 6.5 节 |
 | 清除软件运动故障 | `/Control/reset_motion_fault` | `std_srvs/srv/Trigger` | 资源释放、反馈健康且静止确认后清除软件锁存，不清驱动故障、不使能或自动恢复运动 |
-| 在线驱动急停 / 清错 | `/Control/drive_control` | `com_interfaces/srv/DriveControl` | 天机左/右/双臂及 EtherCAT 腿/腰四轴；独立报告调用与反馈确认，保持停止、不自动使能 |
+| 在线驱动急停 / 清错 | `/Control/drive_control` | `com_interfaces/srv/DriveControl` | 天机左/右/双臂及 EtherCAT 腿/腰四轴或头部两轴；独立报告调用与反馈确认，保持停止、不自动使能 |
+| 示教开关（默认 OFF） | `/Control/set_teach_mode` | `com_interfaces/srv/SetTeachMode` | 左臂/右臂/双臂关节阻抗拖动；第 6.6 节 |
+| 整机清错恢复 | `/Control/recover_robot` | `com_interfaces/srv/RecoverRobot` | 双臂、腰腿和头部清错，可选在实测位置恢复使能；第 6.7 节 |
 | 只读观察 | `wbc_model_node` / `wbc_model.launch.py` | 话题 | 计算 COM、支撑区域、反馈有效性，不下发运动 |
 
 `MoveP`、`MoveL` 不是独立的 ROS Action 名。仓库存在 `HardwareCheck`、`HardwareReset`、`AdjustBasePose`、`PickAndPlace` 等接口文件，但它们不等于当前运控主节点提供相应服务；实际服务以 `ros2 action list -t` 和服务端实现为准。底盘行驶、硬件急停、通用清故障/复位不属于上述四个入口。
@@ -84,7 +90,7 @@ ros2 service call /Control/reset_motion_fault std_srvs/srv/Trigger '{}'
 
 全身动作不包含底盘移动和头部跟随。`whole_body_waist_only=true` 时，仅所选手臂和腰 J4/body_joint 参与，腿 J1/J2/J3 固定在起点。
 
-统一单位：关节位置 rad，关节速度 rad/s，TCP/身体位置 m，超时 ms，结果耗时 s。唯一显式角度例外是 `body_tilt_deg`，单位度。四元数顺序为 `x,y,z,w`，不能用全零四元数。`speed` 是比例，不是 m/s 或角速度。SDK 内部的 mm/degree 转换由适配层完成，ROS 客户端不要重复转换。
+统一单位：关节位置 rad，关节速度 rad/s，TCP/身体位置 m，超时 ms，结果耗时 s。身体倾角字段 `body_tilt_deg` 和 `final_body_tilt_deg` 使用度。四元数顺序为 `x,y,z,w`，不能用全零四元数。`speed` 是比例，不是 m/s 或角速度。SDK 内部的 mm/degree 转换由适配层完成，ROS 客户端不要重复转换。
 
 目标是工具 TCP，工具变换是法兰/模型末端到 TCP 的变换。目标 `PoseStamped.header.frame_id` 必须明确，通常为 `base_link`；手臂/全身的其他坐标系必须存在于加载的 URDF 模型中，转换使用当前状态的模型 FK，不能仅发布一个任意 TF 就认为可用。Action 顶层 `header.frame_id` 不能代替各目标 PoseStamped 的 frame。
 
@@ -101,7 +107,8 @@ ros2 service call /Control/reset_motion_fault std_srvs/srv/Trigger '{}'
 | WBC 腿腰补偿 | MovePose `arm_id=5/6/7` + 水平约束 | 腿腰与手臂使用联合时间参数化；5/6 约束对应单臂，7 约束双臂 |
 | 仅腰参与 WBC | `whole_body_waist_only=false` | 设 true 时冻结腿 J1/J2/J3，只允许 WBC MoveP |
 | 笛卡尔直线 | `enable_move_line=false` | 设 true 为 MoveL；支持单臂、双臂、WBC，也覆盖原地改变姿态 |
-| 连续经过点 | `via_poses=[]` | 仅单臂配置位姿 MoveP，最多 64 点，中间点不要求停稳 |
+| 刚性搬框 | `keep_grasp_rigid=false` | 腰腿 MoveJ 4 按起姿搬运。主从 MoveP 0/1/5/6 接收一个主手目标，7 接收两个顶吸目标，见第 4.6 节 |
+| 连续经过点 | `via_poses=[]` | 单臂或刚性主从 MoveP 可给最多 64 个经过点，任务 YAML 使用配置位姿 |
 | 双臂同步 | `synchronization_mode=0` | 同时开始和结束；值 1 虽有枚举但被拒绝 |
 | 碰撞检查 | `enable_collision_check=0` | 1 自碰撞；2 自碰撞及环境点云；碰撞检查不等于每条路由都能自动绕障 |
 | 目标位置偏移 | `bound_size` 及左右版本 | 在规划坐标系直接叠加 XYZ，实际未用作碰撞包络 |
@@ -116,7 +123,7 @@ ros2 service call /Control/reset_motion_fault std_srvs/srv/Trigger '{}'
 | 视觉位姿目标及偏移 | YAML `use_config_pose`、`vision_*` | 视觉缓存、基准系/视觉局部平移、旋转、目标向下、保持当前 TCP 高度 |
 | 动作编排与恢复 | YAML `parallel_actions`、`move_compound`、结果分支等 | 任务层功能，详见第 10 节；仍受底层资源和运动约束限制 |
 
-WBC 启用水平约束时，要求起点已水平、目标与水平兼容。独立 LEG MoveJ 可使用 `keep_grasp_rigid: true` 自动补偿双臂，保持双吸盘同高、朝下和固定相对位姿；普通 LEG 命令默认不补偿。`force_vertical_down` 仅生成目标姿态；全程约束需在 WBC 动作中显式设置 `keep_tcp_level: true`。
+WBC 启用水平约束时，要求起点已水平、目标与水平兼容。单独 LEG 动作不支持该约束，也不会自动扩成全身动作；需要手臂补偿时应使用 WBC。`force_vertical_down` 仅生成目标姿态；全程约束需在 WBC 动作中显式设置 `keep_tcp_level: true`。
 
 ## 2. 编译、启动与生效配置
 
@@ -263,38 +270,6 @@ ros2 param get /motion_control_ns/motion_control planning_worker_count
 
 实现依据：[启动参数](../src/motion_control_pkg/launch/bringup.launch.py)、[节点初始化](../src/motion_control_pkg/src/main_node.cpp)、[并行规划](../src/motion_control_pkg/src/parallel_planning.cpp)、[持久线程池](../src/motion_control_pkg/include/motion_control_pkg/motion/planning_worker_pool.hpp)、[离线回归](../src/motion_control_pkg/test/parallel_planning_test.cpp)。
 
-### 2.6 普通 IK 失败后的多 seed 重解
-
-2026-11-11 新增。原 IK（包括其已有回退）成功时直接返回；数值失败后追加最多 **24 个新初值**，默认由 **8 个持久求解进程**并行计算。该功能独立于 `planning_worker_count`。启动时预热模型与进程，正常请求不派发随机重解。
-
-| 启动参数 | 默认值 | 作用 |
-|---|---|---|
-| `ik_recovery_enabled` | `true` | 开启普通 IK 失败重解 |
-| `ik_recovery_seed_count` | `24` | 额外初值上限，范围 1–96；不重复已失败的参考初值 |
-| `ik_recovery_worker_count` | `8` | 工作进程上限，范围 1–8 |
-| `ik_recovery_cpus` | `auto` | 混合 SMT 拓扑优先单线程能效核；也可指定逗号分隔的 CPU 编号，数量须与进程数一致 |
-| `ik_recovery_seed_timeout_s` | `0.5` | 单 seed 求解预算，最大 0.5 秒 |
-| `ik_recovery_timeout_s` | `2.0` | 一轮重解总预算，含生成和当前场景传递；仍受 Action 自身剩余时限约束 |
-
-在已核验的 i7-1355U 上，`auto` 对应 CPU 4–11，保留两个 P 核的全部线程；其他机器根据允许的 CPU 集合和拓扑选择，不能把相同逻辑编号直接当作能效核。无混合 SMT 特征时退回可用物理核；可用核不足时缩减进程数。以 `IK failure recovery` 启动日志中的实际 CPUs 和 workers 为准。参数均为启动时只读。
-
-```bash
-# 下一次正常启动时可显式固定这台 x86 的 8 个 E 核。
-ros2 launch motion_control_pkg bringup.launch.py \
-  ik_recovery_enabled:=true ik_recovery_seed_count:=24 \
-  ik_recovery_worker_count:=8 ik_recovery_cpus:=4,5,6,7,8,9,10,11
-```
-
-接入普通单/双臂目标、通用头部/腰腿位姿内核及全身目标 IK。MoveL 续接、旧直线规划接口和全身直线插点保留原求解方式；竖直升降的专用 `LegBodyMotionPlanner::solveHeight` 不属于这次普通位姿 IK 接口。全身调用显式设置 `max_seed_attempts=0` 时保留禁止额外重试的语义。
-
-种子按近/中/远 2:1:1 交错生成，直接在限位和 J6/J7 耦合范围内采样，按关节范围归一化距离去重，保持冻结关节。每次传递当前碰撞模式、碰撞对、盒体/点云及静态 COM 配置；返回候选还在主规划上下文复核 FK、限位、冻结关节、J6/J7、自碰撞/环境及适用的静态 COM。完整轨迹的碰撞、水平/刚性约束、重定时和下发前反馈检查继续执行。
-
-协调进程通过 `posix_spawn` 启动独立 `ik_recovery_worker`，加载模型后在单线程状态创建工作进程，避免从 ROS/DDS 多线程进程直接 `fork`。首个合格候选获确认后停止派发并取消在途求解；请求编号隔离迟到结果。每 seed 的 0.5 秒在迭代边界检查，卡住的工作进程另由协调端隔离回收；总预算/取消后可能有短暂清理时间，不是精确到 0.500 秒的硬实时返回保证。
-
-取消、Action 超时、反馈失效或运动保护阻止重解，超预算结果不被采纳。单个工作进程异常由协调端回收；协调进程本身异常则当次重解失败并记录状态，原 IK 成功路径仍可使用，重新启动运控会重建进程池。`IK recovery` 日志记录实际生成/派发数、超时数、进程数和耗时。
-
-新增离线测试为 `ik_seed_sampler`、`ik_recovery`；求解工作程序不初始化 ROS、不连接电机 SDK。源码编译安装与运行实例是否重启生效须分别核对。
-
 ## 3. MoveJoints：手臂、头部、腰腿
 
 ### 3.1 Goal 全字段
@@ -309,6 +284,8 @@ ros2 launch motion_control_pkg bringup.launch.py \
 | `control_mode` | uint8 | 0 位置；1 手臂关节阻抗。头/腿普通旧路由不会因此成为阻抗控制；身体专用和双关节补偿要求 0 |
 | `keep_tcp_level` | bool，默认 false | 所有 MoveJoints 均须为 false；仅 WBC MovePose 支持开启 |
 | `tcp_level_tolerance_rad` | float64，默认 0.02 rad | 有限且在 `[0.0001,0.1]`；即使关闭约束也要求有效值 |
+| `keep_grasp_rigid` | bool，默认 false | 独立腰腿 MoveJ（4）在位置控制、同步模式 0 下让双臂补偿，保留两手起始相对位姿和倾角 |
+| `grasp_position_tolerance_m` / `grasp_orientation_tolerance_rad` | float64，默认 0.002 m / 0.005 rad | 相对位置和方向容差，位置单位为米 |
 | `joint_name` | string[] | 单臂完整唯一七关节；头部两关节；腿部规则见下文 |
 | `position` | float64[]，rad | 与 joint_name 对应的绝对目标；头部/普通四关节腿路由按固定顺序读取位置 |
 | `left_joint_name` / `right_joint_name` | string[7] | arm_id=2 的左右七关节名 |
@@ -392,7 +369,7 @@ ros2 action send_goal /Control/move_joints com_interfaces/action/MoveJoints \
 
 绝对身体高度不是 TCP 高度，也不是相机到地面距离。倾角 0°不等于 J3=0 rad。倾角模式不要给高度；升降模式不要给倾角。启用动态 ZMP 时当前身体专用模式拒绝执行，静态 COM 和碰撞检查仍可使用。
 
-这些独立腿部 MoveJoints 模式使用 `keep_grasp_rigid: true` 开启双臂自动补偿，不需指定手臂目标。仍不支持 `keep_tcp_level: true`。纯腰转支持单独指定 `body_joint`，四关节、两腿加第三关节补偿、俯仰和升降均可使用刚性约束。详见 [独立腰腿 MoveJ 刚性搬箱](RIGID_GRASP.md#独立腰腿-movej双臂自动补偿)。
+这些独立腿部 MoveJoints 模式不支持 `keep_tcp_level: true`；需要手臂补偿时使用 WBC MovePose。详见 [WBC 末端水平约束](TCP_LEVEL_CONSTRAINT.md)。
 
 ```bash
 # 身体竖直
@@ -460,9 +437,12 @@ precision_arrival: true
 | `control_mode` | uint8 | 0 位置；1 手臂笛卡尔阻抗；全身的腰腿仍下发位置轨迹 |
 | `keep_tcp_level` | bool，默认 false | 仅 arm_id=5/6/7 且 control_mode=0 可设 true；所选手臂补偿腿腰运动，全程水平；起点和目标须已满足 |
 | `tcp_level_tolerance_rad` | float64，默认 0.02 rad | 有限且在 `[0.0001,0.1]`；以 base_link 为参考，允许竖直轴转向但禁止翻面 |
+| `keep_grasp_rigid` | bool，默认 false | 0/1/5/6 的 MoveP 用一个主手 TCP 目标，7 用两个显式顶吸目标 |
+| `constrain_final_body_tilt` / `final_body_tilt_deg` | bool 默认 false / float64 默认 0° | 5/6 的刚性主从 MoveP 可指定身体终点倾角，正值朝底盘 +X；开关关闭时角度填 0 |
+| `grasp_position_tolerance_m` / `grasp_orientation_tolerance_rad` | float64，默认 0.001 m / 0.005 rad | 主从搬框允许 2 mm 时显式传 0.002 m |
 | `target_pose` | PoseStamped | 单臂/单臂全身 TCP 目标，m + 四元数 |
 | `bound_size` | float32[] | 空或三有限值；**实现是目标 XYZ 平移偏移，不是碰撞包络尺寸**，通常填 `[0,0,0]` |
-| `via_poses` | PoseStamped[] | 单臂 MoveP 连续经过点，最多 64 个；每个带 frame；空为普通单目标 |
+| `via_poses` | PoseStamped[] | 单臂或刚性主从 MoveP 的连续经过点，最多 64 个，每个点带 frame |
 | `left_target_pose` / `right_target_pose` | PoseStamped | arm_id=2/7 显式左右 TCP 目标 |
 | `left_bound_size` / `right_bound_size` | float32[3] | 左右目标平移偏移，通常置零 |
 | `synchronization_mode` | uint8 | 双臂/全身双臂只允许 0；1 不支持 |
@@ -479,7 +459,7 @@ precision_arrival: true
 
 `bound_size` 会在目标转入规划坐标系后直接叠加 XYZ，连续 MoveP 的经过点也会叠加此偏移。任务层使用视觉偏移时要求 bound 为零，避免双重补偿。接口文件的“工具/负载包络”注释与当前执行语义不同，以此处及源码为准。
 
-`via_poses` 只允许 arm_id=0/1、MoveP；不可与双臂、全身、MoveL 混用。它是连续经过路径，不保证在每个中间点停稳。
+`via_poses` 支持普通单臂 MoveP 0/1，以及开启刚性主从的 MoveP 0/1/5/6。各点均为所选主手的 TCP 位姿，轨迹连续经过。
 
 字段 `precision_arrival` 为 bool，默认 false；仅 LEG/WBC 位置模式可开启，详见第 3.5 节。
 
@@ -563,13 +543,65 @@ ros2 action send_goal /Control/move_pose com_interfaces/action/MovePose \
   enable_collision_check: 1, timeout_ms: 60000}' --feedback
 ```
 
-改为 MoveL 时将 `enable_move_line` 设 true，并保持 `whole_body_waist_only=false`。任务 YAML 的完整动作片段见第 10.3 节。WBC 根据 TCP 目标解算腿腰与手臂，接口没有同时指定某个腰腿关节角的字段；独立 LEG MoveJ 使用 `keep_grasp_rigid: true` 在保持指定腰腿目标的同时自动补偿双臂，不支持开启 `keep_tcp_level`。
+改为 MoveL 时将 `enable_move_line` 设 true，并保持 `whole_body_waist_only=false`。任务 YAML 的完整动作片段见第 10.3 节。WBC 根据 TCP 目标解算腿腰与手臂，接口没有同时指定某个腰腿关节角的字段；独立 LEG MoveJ 的双手补偿使用 `keep_grasp_rigid`，见第 4.6 节。
 
-全程约束使用实际 `left_arm_tool_tf/right_arm_tool_tf`，覆盖最终 4 ms 指令点、点间关节插值及执行/到位期间的实测 TCP 姿态。腿腰与手臂共用时间参数，不能只检查起终点水平。普通手臂 `arm_id=0/1/2`、头部、独立腿部 MovePose 均不支持启用；MoveJoints 的 `keep_tcp_level` 均不支持，`arm_id=4` 改用刚性抓取开关；阻抗模式也会被拒绝。水平补偿不可行、越限、碰撞或监控异常时动作失败，不转为关闭约束执行。
+全程约束使用实际 `left_arm_tool_tf/right_arm_tool_tf`，覆盖最终 4 ms 指令点、点间关节插值及执行/到位期间的实测 TCP 姿态。腿腰与手臂共用时间参数，不能只检查起终点水平。普通手臂 `arm_id=0/1/2`、头部、独立腿部 MovePose 均不支持启用；MoveJoints 仅 `arm_id=4` 支持；阻抗模式也会被拒绝。水平补偿不可行、越限、碰撞或监控异常时动作失败，不转为关闭约束执行。
 
 参考系为固定 `base_link`，底盘须固定且水平；当前没有 IMU 重力补偿。该约束也没有加入双臂刚性抓持的固定相对位姿或受力约束。`force_vertical_down` 只生成视觉目标姿态，不能代替全程水平约束。
 
 **水平倾角容差 0.02 rad 与关节精定位容差 0.002 rad 分别配置。** 即使收紧 `leg_precision.goal_tolerance_rad`，也不会自动改变 `tcp_level_tolerance_rad` 或手臂关节容差。同时设置 `keep_tcp_level=true` 和 `precision_arrival=true` 时，两项功能在同一个 WBC 动作中共同生效：路径保持 TCP 水平，结束时腿腰按精定位判据到位。详细定义及源码入口见 [WBC 末端水平约束](TCP_LEVEL_CONSTRAINT.md)。
+
+### 4.6 按起始抓姿搬框
+
+`keep_grasp_rigid: true` 以动作开始时的实测关节状态和左右工具 TCP 建立抓取关系。单目标主从 MoveP 和腰腿 MoveJ 保持双手的相对位姿、起始高差和相对底盘的倾角，允许料框平移并绕底盘 Z 轴偏航。主手目标里的俯仰或侧倾改变超过容差，规划会拒绝目标。
+
+| Action 和 `arm_id` | 填写的目标 | 运动部件 |
+|---|---|---|
+| MoveJoints 4 | 腰腿的 `joint_name`、`position` 或支持的身体模式 | 腰腿按目标运动，双臂同步补偿 |
+| MovePose 0 / 1 | 左 / 右主手的 `target_pose` | 双臂同步运动，腰腿固定在起姿 |
+| MovePose 5 / 6 | 左 / 右主手的 `target_pose` | 双臂、腰及三腿关节参与求解，`whole_body_waist_only: true` 可固定三腿关节 |
+| MovePose 7 | `left_target_pose`、`right_target_pose` | 双目标顶吸，两接触点同高，两侧吸盘 +Z 朝下 |
+
+从手的基座坐标系目标等于“主手目标 × 主手起姿的逆 × 从手起姿”。主从模式使用同步位置控制，`enable_move_line`、`keep_tcp_level` 和 `use_force_control` 均为 false。腰腿 MoveJ 的默认位置容差是 2 mm，MovePose 的默认值是 1 mm。两者的默认方向容差均为 0.005 rad。
+
+**主从 MoveP 同时指定身体终点倾角。** 在现有的左主手（5）或右主手（6）Goal 或任务 YAML 的 `params` 中加入以下字段，主手继续使用本次任务的 `target_pose`。
+
+```yaml
+keep_grasp_rigid: true
+constrain_final_body_tilt: true
+final_body_tilt_deg: 0.0     # 竖直；例如 8.0 向 base_link +X 倾 8°，-8.0 向 -X
+whole_body_waist_only: false
+enable_move_line: false
+```
+
+倾角以 `base_link` 为参考，目标是让 `body_link` 的 +Z 指向 `[sin(θ), 0, cos(θ)]`。双手的抓持约束覆盖全程；身体倾角只在最后一个终点约束，起点和途经点的倾角可变化。IK 同时求两个 TCP 和身体方向，重定时后的终点方向误差须在 0.002 rad 内，实测到位须在 0.01 rad 内并通过原有的双手和腿腰稳定判据。三腿固定时只能保持已有倾角，改变倾角请使用 `whole_body_waist_only: false`。此版 MovePose 需要调用端和服务端加载同版重新生成的 `com_interfaces`。
+
+刚性主从 WBC MoveP（5/6）的腿腰参与程度可通过节点启动参数 `wbc_rigid_leader_lower_body_weights` 调整。四项依次对应 `leg_joint1`、`leg_joint2`、`leg_joint3`、`body_joint`，均须有限且非负。默认值为 `[1.0, 1.0, 1.0, 0.2]`。每个手臂关节的单步位移权重是 0.05。降低某个腿关节的权重，会降低 IK 使用该关节的代价。需要靠近指定腿姿时，实际终点应按本次任务的起姿和 TCP 目标复核。
+
+例如，上抬任务的腿腰起姿为 `[-0.53, 2.78, -1.70, 0.0]` rad，人工参考终姿为 `[-0.70, 1.20, -0.50, 0.0]` rad。以下试验值填写在运控节点现有的 `ros__parameters` 下，双臂的刚性搬运和身体终点倾角仍由 MovePose Goal 指定。
+
+```yaml
+wbc_rigid_leader_lower_body_weights: [0.8, 0.0725, 0.0725, 3.0]
+```
+
+下面是 GX12-02 实测起姿在 MuJoCo 中回放的右主手 WBC MoveP Goal。位置单位为米，四元数顺序为 xyzw。目标取自原刚性腰腿 MoveJ 的右手终点，左手目标由运控生成。
+
+```yaml
+arm_id: 6
+keep_grasp_rigid: true
+grasp_position_tolerance_m: 0.002
+grasp_orientation_tolerance_rad: 0.005
+target_pose:
+  header: {frame_id: base_link}
+  pose:
+    position: {x: 1.044456318, y: -0.271335518, z: 0.857651771}
+    orientation: {x: -0.000115254, y: 0.001437143, z: -0.019607321, w: 0.999806718}
+enable_collision_check: 1
+speed: 0.1
+timeout_ms: 120000
+```
+
+从该起姿单发目标，轨迹时长 5.096 s，右手终点位置误差 0.0136 mm，全程双手最大相对位置误差 0.1205 mm。MuJoCo 使用固定底盘、GX12-02 标定模型及 `.29` 左右夹爪的工具变换，两侧法兰到 TCP 的 X 偏移均为 0.0115 m。夹持力和带载接触需实机测量。本例中头部俯仰连杆原点的终高在腰腿 MoveJ 下为 1.486 m，在右手 WBC MoveP 下为 1.334 m。WBC 按 TCP 目标选择腰腿终姿。需要复现指定腰腿角度时，可使用刚性 MoveJ。[MoveJ 与右手 WBC MoveP 的 MuJoCo 对照视频](GX12-02/rigid-grasp-right-wbc-movep.mp4) · [刚性抓取说明](RIGID_GRASP.md)
 
 ## 5. ControlGripper 与 ControlSuck
 
@@ -597,7 +629,36 @@ ros2 action send_goal /Control/control_gripper com_interfaces/action/ControlGrip
   com_port: [2, 2], block_until_complete: true, timeout_ms: 10000}' --feedback
 ```
 
-Result：`success`、`final_position[]`、`final_torque[]`、`error_message`。Feedback：`current_position[]`、`current_torque[]`、`current_speed[]`、`progress_rate`、`header`。左右固定索引 0/1；未选侧数据不能当作有效新测量。当前取消请求被拒绝，因为没有经过验证的夹爪物理停止命令。
+Result：`success`、`final_position[]`、`final_torque[]`、`error_message`。Feedback：`current_position[]`、`current_torque[]`、`current_speed[]`、`progress_rate`、`header`。左右固定索引 0/1；未选侧数据不能当作有效新测量。DS485 位置模式接受 Action 取消，驱动对该 Goal 占用的夹爪请求锁舵并返回结果。Jodell 后端拒绝 Action 取消。
+
+#### 5.1.1 恒定 PWM
+
+GX12-02 的 DS485 夹爪使用机器配置的左右通道和设备 ID。运控参数 `gripper_type: ds485` 选择该后端，`ds485_gripper_config` 默认读取 `/opt/onecube/motion_control/config/ds485_gripper.yaml`。运控进程复用已有的 MarvinSDK 会话。两种启动策略使用同一套末端总线，一次选择一种。
+
+| 标准 bringup 启动参数 | 运控入口 | 适用指令 |
+|---|---|---|
+| `ds485_control_strategy:=position`（默认） | `/Control/control_gripper` 或 `/ds485/gripper/command` | 按左右标定做位置开合，Action 通过 `gripper_id` 选择单侧或双侧 |
+| `ds485_control_strategy:=torque` | `/ds485/servo/set_torque`，类型为 `ds485_interfaces/srv/ServoSetTorque` | 对一个电机下发有符号恒定 PWM，两侧可分别控制 |
+
+恒定 PWM 表示电机输出占空比，单位为千分比，实际夹持力随机构和负载变化。每次服务请求选择 `side: 0` 左或 `side: 1` 右。正负号表示电机方向，开闭方向以该侧机械安装为准。位置控制的 `max_torque` 字段仍是原 Action 的限幅参数。
+
+| 请求字段 | 值与行为 |
+|---|---|
+| `pwm` | −1000 到 +1000。非零值下发至寄存器 `0x6E`。0 请求该侧制动并恢复进入前的电机模式 |
+| `duration_ms` | 正数从运动帧交给传输层时计时，到期制动。0 使非零输出持续至替换、停止或故障处理 |
+
+以下为服务请求示例。第一条是左侧 +10% 占空比的 200 ms 脉冲，第二条请求左侧停止。
+
+```bash
+ros2 service call /ds485/servo/set_torque ds485_interfaces/srv/ServoSetTorque \
+  '{side: 0, pwm: 100, duration_ms: 200}'
+ros2 service call /ds485/servo/set_torque ds485_interfaces/srv/ServoSetTorque \
+  '{side: 0, pwm: 0, duration_ms: 0}'
+```
+
+返回的 `sent` 表示帧已交给传输层，`acknowledged` 表示收到成功短应答。`stop_confirmed` 表示已读回制动状态并两次确认零速度、零 PWM 和运动标志清除。持续输出请求返回成功时应通过 `/ds485/state` 查看实际 PWM。`/ds485/gripper/health` 提供该侧的阶段和原因。`STOP_UNCONFIRMED` 或 `MODE_RESTORE_UNCONFIRMED` 会标明哪一步未能确认。同侧停止可抢占当前脉冲，另一侧独立运行。运控收到整机停止或退出请求时先通知正在输出的夹爪制动，退出流程随后等待工具空闲。
+
+舵机速度限制使用小端无符号 16 位寄存器 `0x5D`，单位为 °/s。电流限制为 `0x5C`，单位为 mA。协议及响应细节见[夹爪驱动的恒定 PWM 说明](../src/ds485_driver/doc/constant-torque.md)。
 
 ### 5.2 吸盘字段
 
@@ -677,14 +738,14 @@ MoveJ 改服务路径为 `/Control/move_joints/_action/cancel_goal`。取消请�
 
 | 字段 | 值与语义 |
 |---|---|
-| `target` | `0` 左臂 A；`1` 右臂 B；`2` 双臂；`3` 腿/腰四轴（J1/J2/J3/腰，EtherCAT 别名 30/29/28/27） |
+| `target` | `0` 左臂 A；`1` 右臂 B；`2` 双臂；`3` 腿/腰四轴（J1/J2/J3/腰，EtherCAT 别名 30/29/28/27）；`4` 头部两轴（别名 32/31） |
 | `operation` | `0` 在线急停；`1` 清除驱动故障 |
 | `command_issued`（响应） | SDK 已调用或总线已写入；不能单独证明硬件停止/清错 |
 | `feedback_confirmed`（响应） | 新鲜且前进的设备帧确认去使能和静止；清错另检查错误码 |
 | `success`（响应） | 只有调用和反馈均确认才为 true |
 | `message`（响应） | 原始驱动状态/错误码或拒绝、超时原因 |
 
-服务先锁存整机运动，阻断 WBC 等旧轨迹继续下发，再针对选中驱动操作。手臂使用 `EStop("A"/"B"/"AB")` 和 `OnClearErr_A/B()`；清错检查控制器状态与各关节 `SERVO*ERR*` 返回值。腿/腰在现有总线线程中使用 `enabled=0` 去使能、`enabled=-1` 清错 200 ms 后保持 `enabled=0`；不改变头部目标。清错要求资源空闲、部件已静止且处于去使能或故障状态，急停无需先满足这些条件。
+服务先锁存整机运动，阻断 WBC 等旧轨迹继续下发，再针对选中驱动操作。手臂使用 `EStop("A"/"B"/"AB")` 和 `OnClearErr_A/B()`；清错检查控制器状态与各关节 `SERVO*ERR*` 返回值。所选腿/腰或头部在现有总线线程中使用 `enabled=0` 去使能、`enabled=-1` 清错 200 ms 后保持 `enabled=0`；只操作所选部件，其他部件仍受整机软件封锁保护。清错要求资源空闲、部件已静止且处于去使能或故障状态，急停无需先满足这些条件。
 
 确认门限：反馈年龄 ≤100 ms，至少 5 组新帧连续稳定 ≥100 ms，速度 ≤0.01 rad/s，窗口位移 ≤0.001 rad。缺少真实 PDO 时间戳的旧腿部 SDK 不允许清错，也不能确认停止；不会将重复读缓存计作新帧。急停可中断同类驱动的清错等待。该网络操作不提供硬件急停/STO/抱闸确认，也不自动使能、软件复位或继续运动。调用后应分别检查请求返回值与实测反馈确认。
 
@@ -730,6 +791,101 @@ body_error off
 停止期间状态为 `ERROR_TRACKING_STOPPING`、`ERROR_TRACKING_STANDSTILL_CONFIRMED` 或 `ERROR_TRACKING_STOP_UNCONFIRMED`。未确认停止时继续阻止新任务。恢复后回到 `MONITORING`，`last_error_stop` 保留带 `arm_error` 或 `body_error` 标记的原因；状态还分别报告两组的 ON/OFF、`*_limit_rad` 与 `*_hard_limit_rad`。
 
 开关仅控制相对已发送指令的位置误差门槛及普通运动中的保持偏移检查。URDF 位置/速度限制、反馈有效性和年龄、驱动错误、最终到位要求（腿/腰/头默认 `0.02 rad`，开启精定位时默认 `0.002 rad`）、TCP/碰撞约束、显式停止及启动回零的专用约束继续执行。这些实际故障仍锁存；若跟踪停止期间出现这类故障，停止升级为普通故障，不能自动解除。软件停止不代表驱动 Quick Stop、STO 或抱闸确认。
+
+### 6.6 天机示教开关
+
+2026-11-13 新增，已安装到 `.18` 运控，配套接口也已安装到 `.23`。
+完整的参数、启动准备、返回值和故障处理见[天机示教与整机恢复使用说明](../src/motion_control_pkg/doc/TEACH_AND_RECOVERY.md)。
+交付时两个生产节点保持停止。当前禁止真机开启阻抗和下发关节角，下面命令仅作为以后允许操作时的使用说明。
+
+service `/Control/set_teach_mode` 的请求类型是 `com_interfaces/srv/SetTeachMode`：
+
+| 请求字段 | 默认值 | 说明 |
+|---|---|---|
+| `target` | 2 | 0 左臂 A，1 右臂 B，2 双臂 |
+| `enable` | false | true 开启关节阻抗拖动示教，false 退出 |
+
+进程启动时实际示教始终为 OFF。`teach_mode_available=true` 只表示允许响应开启请求，
+不会自动进入示教；设为 false 可禁止开启，见第 8.7 节。
+
+在 `.18` 命令终端准备环境；以下沿用本次停机前的域 43 / Fast DDS，必须与实际运控一致：
+
+```bash
+cd /home/it/ylf_wbc
+source /opt/ros/humble/setup.bash
+source install/setup.bash
+export ROS_DOMAIN_ID=43
+export ROS_LOCALHOST_ONLY=0
+export RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+ros2 service type /Control/set_teach_mode
+ros2 topic echo /Control/motion_safety std_msgs/msg/String --once
+```
+
+service 需要运控已经正常启动，**不需要启动 task_manager**。正常 bringup 会初始化驱动、
+可能执行头部回零，不能用启动运控替代只读检查。`.18/.23` 原 `.bashrc` 是域 42 / Cyclone DDS，
+本次未改写；启动终端与命令终端须显式对齐，不能直接混用本节与旧 42 域示例。
+
+实际步骤：停止继续提交任务，等待启动和运动/工具任务退出、全身反馈健康并停稳；
+松开末端按钮，调用开启；收到 `success: true` 且 `feedback_confirmed: true` 后，
+按住所选臂的物理末端按钮拖动。退出前松开按钮并停稳，再用同一 target 关闭。
+
+```bash
+# 双臂开启：会进入阻抗示教，本次禁止执行
+ros2 service call /Control/set_teach_mode com_interfaces/srv/SetTeachMode '{target: 2, enable: true}'
+
+# 双臂退出：正常退出会发送实测位置保持目标，本次禁止执行
+ros2 service call /Control/set_teach_mode com_interfaces/srv/SetTeachMode '{target: 2, enable: false}'
+```
+
+单臂将两条命令的 target 同时改为 0 或 1；更换选择前先退出已开启的示教臂。
+正常进入示教不需要先调用 `stop_motion`，它会锁存故障并导致开启被拒绝。
+开启期间拒绝 MoveJ/MovePose 和夹爪/吸盘 Action，SDK 发送层也拦截普通轨迹。
+
+响应 `active_mask` 为 0=关闭、1=左臂、2=右臂、3=双臂。失败时非零也可能表示切换结果
+不确定，不能仅凭该值认定成功；检查 `success`、`feedback_confirmed` 和 `message`。
+正常关闭保持拖动后的实测位置；故障锁存期间的关闭只退出拖动并下使能，需要整机恢复后
+才允许新运动。`/Control/motion_safety` 同时提供 `teaching_mask` 与 `maintenance_active`。
+
+### 6.7 整机清错恢复
+
+service `/Control/recover_robot`（`com_interfaces/srv/RecoverRobot`）统一处理双臂、
+腰腿四轴及头部两轴。先停止提交任务并等资源释放；服务会自行安装软件封锁。
+它与只清软件锁存的 `/Control/reset_motion_fault` 是不同入口。
+
+| 请求字段 | 默认值 | 说明 |
+|---|---|---|
+| `enable_after_clear` | true | false 仅清错并保持下使能/软件锁存；true 清错后在实测位置恢复使能并解除锁存 |
+
+建议显式填写该字段，两种命令择一使用，不要求连续执行：
+
+```bash
+# 只清错：仍会下使能和发送驱动复位命令，不是只读查询
+ros2 service call /Control/recover_robot com_interfaces/srv/RecoverRobot '{enable_after_clear: false}'
+
+# 清错并恢复：会发送实测位置保持目标，本次禁止执行
+ros2 service call /Control/recover_robot com_interfaces/srv/RecoverRobot '{enable_after_clear: true}'
+```
+
+流程为封锁动作入口 → 三组下使能并确认停稳 → 双臂/腰腿/头部清错 → 可选恢复使能
+→ 检查反馈 → 解除软件锁存。初始停稳未确认时不进入清错；清错阶段某组失败仍尝试
+其他组，但不进入使能。使能/软件恢复失败会请求全部组下使能，旧轨迹始终不自动续跑。
+
+| 响应字段 | 仅清错成功 | 清错并恢复成功 |
+|---|---|---|
+| `success` | true | true |
+| `arms_cleared` / `lower_body_cleared` / `head_cleared` | 均为 true | 均为 true |
+| `drives_enabled` | false | true |
+| `motion_ready` | false | true |
+
+完整恢复后读取新状态，应为 `state=MONITORING`、`teaching_mask=0`、
+`maintenance_active=0` 且反馈健康。只清错成功仍保留软件锁存，不能立即发运动；
+以后允许恢复使能时，重新显式调用 true。失败时保存 `message` 和各组结果，排查
+通讯、驱动错误、静止条件或 URDF 限位，不要用软件复位绕过，也不要自动重试旧任务。
+`drives_enabled=false` 不是所有电机均已确认下使能的证明，仍需看反馈。
+
+本 service 不执行系统重启或控制进程重启；task_manager 不自动调用它，也未新增对应
+YAML action_type / Modbus 自动恢复入口。完整操作与常见错误见[专题说明](../src/motion_control_pkg/doc/TEACH_AND_RECOVERY.md)。
+
 
 ## 7. 碰撞与环境点云
 
@@ -796,7 +952,11 @@ ros2 topic hz /fusion/synced_robot_vision
 
 ### 8.3 工具动力学
 
-`left_tool_dynamics`、`right_tool_dynamics` 各 10 个 double，顺序为 `[M,MCP_X,MCP_Y,MCP_Z,I_XX,I_XY,I_XZ,I_YY,I_YZ,I_ZZ]`。MCP 是相对法兰的质心，单位 **mm**；质量和惯量使用 SDK 对应单位，必须与实际负载一致。要求所有值有限、质量 >0、惯量张量物理有效。源码默认：
+`left_tool_dynamics`、`right_tool_dynamics` 各 10 个 double，顺序为 `[M,MCP_X,MCP_Y,MCP_Z,I_XX,I_XY,I_XZ,I_YY,I_YZ,I_ZZ]`。质量单位为 **kg**；MCP 是 SDK 法兰坐标系下的质心，单位 **mm**；惯量为**法兰原点、法兰坐标轴下的 kg·m²**，需要由部件质心惯量旋转并按平行轴定理合并。运控直接传入该数组，不会自动转换其坐标系或惯量参考点。
+
+2026-11-13，`.18` 已按用户选择，以当前安装 URDF 的完整夹爪（基体＋两手指）重新计算并更新 `/opt`：两侧均为 1.6 kg，法兰质心约为左 `[0,-0.225135,74.964878]`、右 `[0,-0.503136,74.964877]` mm。来源、完整数组、转换方法和离线复算命令见 [示教与恢复说明](../src/motion_control_pkg/doc/TEACH_AND_RECOVERY.md#当前-18-完整夹爪的动力学转换)。这是模型标称值，未做实机负载辨识。
+
+下列仍是源码/通用模板中的**历史默认值**，原始坐标系尚不明确，不应覆盖本机现用 `/opt`：
 
 ```yaml
 left_tool_dynamics: [1.7, -0.36326579, -174.45006830, -0.57521107,
@@ -885,6 +1045,18 @@ ros2 param get /motion_control_ns/motion_control head_precision.goal_tolerance_r
 
 回零到位至少要求两轴误差 ≤0.002 rad、5 帧递增反馈、连续稳定 200 ms；若 `head_precision` 配置更严格则采用更严格条件。启动例外在回零成功或失败后收回，URDF 和正常 MoveJ 限位不变。恢复流程、失败处理与配置示例见 [HEAD_STARTUP_HOMING.md](HEAD_STARTUP_HOMING.md) 和 [head_startup_home.yaml](../src/motion_control_pkg/config/head_startup_home.yaml)。
 
+### 8.7 示教能力开关
+
+| 参数 | 类型 / 默认值 | 生效方式 |
+|---|---|---|
+| `teach_mode_available` | bool，true | 启动时只读；false 禁止开启示教，关闭请求仍可提交；实际示教每次启动都为 OFF |
+
+从 `/opt/onecube/motion_control/config/motion_control_config.yaml` 读取，合并到现有
+`/motion_control_ns/motion_control.ros__parameters` 下，不能用小片段覆盖整份配置。
+`ros2 param set` 不能热切换它；实际开关使用第 6.6 节的 service。
+示教复用现有左右 TCP、工具动力学和关节阻抗 K/D 参数；本次 `/opt` 配置未改写。
+
+
 ## 9. COM、ZMP 与 observer 参数
 
 ### 9.1 运控 WBC 启动参数
@@ -905,6 +1077,8 @@ ros2 param get /motion_control_ns/motion_control head_precision.goal_tolerance_r
 | `wbc_joint_state_topic` | `/wbc/joint_states` | 可靠全身 JointState 输入 |
 | `wbc_reference_max_duration_sec` | 60.0 | 动态模式才声明；参考轨迹时长预算，有限且 >0 |
 | `wbc_reference_max_zmp_scale` | 10.0 | 动态模式才声明；ZMP 时间缩放预算，有限且 ≥1 |
+
+标准 `bringup.launch.py` 默认将 `wbc_static_com_enabled` 和 `wbc_dynamic_zmp_enabled` 设为 false，启动参数覆盖机器 YAML 的同名项。启用静态 COM 时，在现有启动参数中加 `wbc_static_com_enabled:=true`。同时使用动态 ZMP 时还要加 `wbc_dynamic_zmp_enabled:=true`，并满足该模式的接触和反馈条件。
 
 四轮 link 默认是 `base_front_wheel_1_pitch_link`、`base_rear_wheel_1_pitch_link`、`base_front_wheel_2_link`、`base_rear_wheel_2_link`。未知转向 joint 默认是 `base_front_wheel_1_yaw_joint`、`base_rear_wheel_1_yaw_joint`。
 
@@ -979,11 +1153,12 @@ ros2 run motion_control_pkg wbc_zmp_audit /path/to/robot.urdf \
 | `frame_id` | 目标坐标系，转入 PoseStamped.header.frame_id；视觉偏移/缓存要求显式填写 |
 | `target_pose` | `[x,y,z,qx,qy,qz,qw]`，不是 PoseStamped 对象；单臂分支仍解析此数组 |
 | `left_target_pose/right_target_pose` | 双臂同样为七元素数组 |
-| `via_poses` | 七元素数组的列表，仅配置位姿、单臂 MoveP，最多 64 |
+| `via_poses` | 七元素数组的列表，单臂或刚性主从 MoveP 的配置位姿，最多 64 |
 | `bound_size/left_bound_size/right_bound_size` | 必须按相应分支提供三元素数组，视觉偏移时全零 |
 | `speed` | move_pose 默认 0.5；move_joints 必填；建议显式给值 |
 | `use_force_control` / `timeout_ms` | move_pose 必填，当前力控应 false |
 | `whole_body_waist_only` / `enable_move_line` | 默认 false，限制同 Action |
+| `constrain_final_body_tilt` / `final_body_tilt_deg` | 同 MovePose，主从 WBC 搬运的身体终点倾角见第 4.6 节 |
 | `keep_tcp_level` | 默认 false；仅 move_pose 的 arm_id=5/6/7（包括复合动作中的 WBC 子动作）可显式设 true；其他动作设 true 被拒绝 |
 | `tcp_level_tolerance_rad` | 默认 0.02，有限且在 `[0.0001,0.1]` rad |
 | `hand_action_type` | 默认空，当前保留空 |
@@ -1202,6 +1377,45 @@ preplanned dispatch missed 4 ms deadline at sample 1300 phase=after_sample wake_
 
 以下保留完整字段类型、枚举、Result 和 Feedback，便于客户端开发核对。`---` 分隔 Goal、Result、Feedback。接口注释若与执行差异冲突（特别是 bound_size），以正文及服务端代码为准。
 
+### SetTeachMode.srv
+
+来源：[SetTeachMode.srv](../src/com_interfaces/srv/SetTeachMode.srv)
+
+```text
+# Runtime switch. Every controller start begins with teaching OFF.
+uint8 LEFT_ARM=0
+uint8 RIGHT_ARM=1
+uint8 BOTH_ARMS=2
+uint8 target 2
+bool enable false
+---
+# Success requires advancing feedback echoing the requested mode.
+bool success
+bool command_issued
+bool feedback_confirmed
+uint8 active_mask
+string message
+```
+
+### RecoverRobot.srv
+
+来源：[RecoverRobot.srv](../src/com_interfaces/srv/RecoverRobot.srv)
+
+```text
+# Explicit whole-robot recovery: both arms, waist/legs and head.
+# false clears drives and retains disable/fault fence; true also enables at
+# measured positions and resets the software latch after feedback confirmation.
+bool enable_after_clear true
+---
+bool success
+bool arms_cleared
+bool lower_body_cleared
+bool head_cleared
+bool drives_enabled
+bool motion_ready
+string message
+```
+
 ### MoveJoints.action
 
 来源：[MoveJoints.action](../src/com_interfaces/action/MoveJoints.action)
@@ -1268,12 +1482,19 @@ uint8 leg_motion_mode
 # TILT holds measured J1/J2/body_joint; omitted angle means upright (0 degrees).
 float64 body_tilt_deg
 # RELATIVE: delta Z; ABSOLUTE: body_link origin Z in base_link; metres.
-# Both height modes hold body_link orientation, X/Y and all upper-body joints.
+# Both height modes hold body_link orientation and X/Y. Upper-body joints hold
+# by default; keep_grasp_rigid enables synchronized arm compensation.
 float64 body_height_m
 # Optional precision arrival for HEAD/LEG only; defaults off.
 # true selects head_precision/leg_precision, including the ordinary MoveJ slow suffix.
-# Body orientation/height modes retain their constrained paths and only change settling.
+# Body orientation/height and rigid-grasp modes retain their constrained paths
+# and only change settling; no ordinary single-leg slow suffix is appended.
 bool precision_arrival false
+# LEG MoveJ captures the measured left_T_right, signed TCP height difference
+# and tool tilt relative to base_link. Common translation and yaw are free.
+bool keep_grasp_rigid false
+float64 grasp_position_tolerance_m 0.002
+float64 grasp_orientation_tolerance_rad 0.005
 ---
 bool success
 string error_message
@@ -1337,8 +1558,18 @@ uint8 control_mode
 bool keep_tcp_level false
 float64 tcp_level_tolerance_rad 0.02
 
+# Rigid grasp uses calibrated tool TCPs and holds the measured initial left_T_right.
+# MoveP 0/1 (arms only), 5/6 (WBC): target_pose is the left/right leader's TCP goal.
+# Both arms move synchronously. The follower target is derived from the initial grasp.
+# Leader MoveP preserves the initial tilt and signed height difference; translation and yaw are free.
+# WBC BOTH (7) uses two explicit goals with common height and both suction +Z axes down.
+# Requires synchronized position control. Mutually exclusive with keep_tcp_level.
+bool keep_grasp_rigid false
+float64 grasp_position_tolerance_m 0.001
+float64 grasp_orientation_tolerance_rad 0.005
+
 # ARM_LEFT/ARM_RIGHT 使用 target_pose/bound_size。
-# Optional continuous MoveP via TCP poses; single arm only, no intermediate stops.
+# Optional continuous MoveP via TCP poses of the selected arm or rigid-grasp leader.
 # Empty preserves the existing one-target action. Each via pose supplies its frame.
 geometry_msgs/PoseStamped[] via_poses
 geometry_msgs/PoseStamped target_pose    # 目标 6D 位姿，位置单位：米
@@ -1375,6 +1606,10 @@ bool whole_body_waist_only false
 # false: ordinary 0.02 rad / 100 ms settling; true: configured leg_precision.
 # Does not change arm/TCP tolerances, trajectory geometry or tracking protection.
 bool precision_arrival false
+# Rigid leader WBC MoveP only. End body_link Z in base_link X/Z plane,
+# positive toward +X. Intermediate tilt is free.
+bool constrain_final_body_tilt false
+float64 final_body_tilt_deg 0.0
 ---
 bool success
 string error_message

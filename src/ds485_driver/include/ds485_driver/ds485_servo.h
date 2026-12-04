@@ -79,13 +79,8 @@ public:
     /**
      * @param port  第 1 层总线，生命周期由调用者管理
      * @param id    舵机 ID 0~250
-     * @param shared 同一总线挂多台舵机时传入共用的事务管理器，由调用者管理生命周期。
-     *               共用后隔离窗、迟到包清理和统计按整条总线计算；为空时本对象自带一个。
      */
-    Ds485Servo(Rs485Port *port, uint8_t id, ds485::SerialTransactionManager *shared = nullptr);
-    // 内部保存事务管理器地址，复制后会指向原对象，因此禁止复制。
-    Ds485Servo(const Ds485Servo &) = delete;
-    Ds485Servo &operator=(const Ds485Servo &) = delete;
+    Ds485Servo(Rs485Port *port, uint8_t id);
 
     /**
      * @brief 总线时序
@@ -96,7 +91,7 @@ public:
 
     uint8_t Id() const { return id_; }
     Rs485Port *Port() const { return port_; }
-    ds485::SerialTransactionManager &Transactions() { return *transactions_; }
+    ds485::SerialTransactionManager &Transactions() { return transactions_; }
     double LastTargetSendMs() const { return target_sent_ms_; }
     bool WriteInterpolated(int32_t target);
     bool PrepareTrajectory(uint16_t pwm, uint16_t current, uint16_t speed);
@@ -193,8 +188,7 @@ private:
 
     Rs485Port *port_;
     uint8_t id_;
-    ds485::SerialTransactionManager own_transactions_;
-    ds485::SerialTransactionManager *transactions_;  // own_transactions_ 或同总线共用的管理器
+    ds485::SerialTransactionManager transactions_;
     double target_sent_ms_ = -1;  // 总线线程在 0x69 或 0x6E 交给传输层后更新，用于规划周期和脉冲计时。
 
     bool probed_;

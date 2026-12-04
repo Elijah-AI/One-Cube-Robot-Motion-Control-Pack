@@ -3,7 +3,6 @@ uint8 side            # 0 左 1 右
 uint8 address         # 寄存器地址，例如 0x46=70 角度
 uint8 length          # 期望数据长度；0 表示不检查
 uint8[] request       # 读指令附带参数，只有 0x59 地址列表读需要，其他留空
-int16 servo_id -1     # 本侧舵机 ID；-1 为本侧第一台
 ---
 bool success
 string message

@@ -76,13 +76,6 @@ bool SerialTransactionManager::Interrupted() const
     return context_.interrupted && context_.interrupted();
 }
 
-bool SerialTransactionManager::Preempts(uint8_t id) const
-{
-    // 紧急停止可以抢占隔离。单台总线沿用原规则。多台总线上，另一台的迟到包可能仍在线上，
-    // 发给其他舵机的请求会让两台同时回包，因此只放行广播停止帧和隔离来源的同一台。
-    return context_.stop && (!shared_bus_ || id == DS485_ID_BROADCAST || id == quiet_owner_);
-}
-
 Response SerialTransactionManager::Exchange(uint8_t id, uint8_t cmd, uint8_t address, const uint8_t *data,
     int length, int expected, bool expects_ack)
 {
@@ -160,9 +153,9 @@ Response SerialTransactionManager::Exchange(uint8_t id, uint8_t cmd, uint8_t add
         int count = 0, captured = 0, mismatches = 0;
         uint8_t raw[2 * DS485_FRAME_MAX];
         // 上一次超时后，即使没有新字节，也等过一个应答窗。遇到迟到包继续等待静默间隔。
-        // 紧急停止可以抢占隔离（多台总线的限制见 Preempts）；其执行结果另由异类型读请求确认。
+        // 紧急停止可以抢占隔离；其执行结果另由异类型读请求确认。
         uint8_t chunk[DS485_FRAME_MAX];
-        while (!Preempts(id) && port_->NowMs() < quiet_until_ && port_->NowMs() < budget && !Interrupted())
+        while (!context_.stop && port_->NowMs() < quiet_until_ && port_->NowMs() < budget && !Interrupted())
         {
             int n = port_->Receive(chunk, sizeof(chunk), 0);
             if (n < 0)
@@ -173,20 +166,6 @@ Response SerialTransactionManager::Exchange(uint8_t id, uint8_t cmd, uint8_t add
             if (n > 0)
             {
                 quiet_until_ = std::max(quiet_until_, port_->NowMs() + std::max(2, gap_ms_));
-                if (settling_)
-                {
-                    // 无应答帧之后不该有字节。来源不明，之后任何一台都不能抢占这段隔离。
-                    settling_ = false;
-                    quiet_owner_ = 0xFF;
-                    if (log_)
-                    {
-                        std::ostringstream line;
-                        line << "UNSOLICITED_RX device=" << port_->Name() << " bytes=" << n
-                             << " after_no_reply_frame next_servo_id=" << int(id) << " rx_hex=[" << ToHex(chunk, n)
-                             << "]";
-                        log_(true, line.str());
-                    }
-                }
             }
             port_->SleepMs(1);
         }
@@ -206,7 +185,6 @@ Response SerialTransactionManager::Exchange(uint8_t id, uint8_t cmd, uint8_t add
         parser_.Reset();
         if (reason.empty())
         {
-            settling_ = false;
             port_->Clear();
             send_start = port_->NowMs();
             const double send_deadline = std::min(budget, send_start + response_limit);
@@ -234,15 +212,6 @@ Response SerialTransactionManager::Exchange(uint8_t id, uint8_t cmd, uint8_t add
         {
             result.ok = true;
             reason = "TX_NO_ACK_EXPECTED";
-            const double settle = written + std::max(kNoReplySettleMs, gap_ms_);
-            if ((group_write || staged) && settle > quiet_until_)
-            {
-                // 同步帧没有应答，也无法知道各台何时处理完。下一帧前至少静默一段，
-                // 期间收到的字节按迟到包处理并延长隔离。单台普通写保持原时序。
-                quiet_until_ = settle;
-                quiet_owner_ = id;
-                settling_ = true;
-            }
         }
         while (result.sent && !result.ok && port_->NowMs() < deadline && !Interrupted())
         {
@@ -350,14 +319,10 @@ Response SerialTransactionManager::Exchange(uint8_t id, uint8_t cmd, uint8_t add
                 }
             }
             quiet_until_ = end + timeout_ms_;
-            quiet_owner_ = id;
-            settling_ = false;
         }
         if (!result.sent && reason == "SERIAL_WRITE_FAILED")
         {
             quiet_until_ = end + timeout_ms_;
-            quiet_owner_ = id;
-            settling_ = false;
         }
         if (reason == "RX_TIMEOUT")
         {

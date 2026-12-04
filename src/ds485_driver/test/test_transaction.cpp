@@ -182,73 +182,20 @@ void TestTransactions()
     before = port.writes;
     r = t.Exchange(1, 3, 0x69, &zero, 1, 0, true);
     assert(r.error == "TX_CANCELED" && port.writes == before);
+    // Single-slave production timing: interrupt an in-flight feedback read.
+    // A late reply must drain before the next ordinary read is accepted.
+    Wire delayed;
+    SerialTransactionManager feedback(&delayed);
+    feedback.Timing(100, 1000);
+    delayed.on_send = [](Wire &w) { w.Add(250, Reply()); };
+    TransactionContext command;
+    command.interrupted = [&] { return delayed.now >= 150; };
+    feedback.Context(command);
+    const auto canceled = feedback.Exchange(1, 2, 0x46, nullptr, 0, 4, true);
+    assert(canceled.sent && !canceled.ok && delayed.now == 150 && delayed.writes == 1);
+    feedback.Context({});
+    delayed.on_send = [](Wire &w) { w.Add(1, Reply()); };
+    const auto fresh = feedback.Exchange(1, 2, 0x46, nullptr, 0, 4, true);
+    assert(fresh.ok && fresh.sent_ms >= 1250 && delayed.writes == 2);
 
-    // 无应答同步帧后至少静默 max(5, gap) 再发下一帧；期间收到字节则延长隔离并告警。
-    Wire bus;
-    bus.on_send = [](Wire &) {};
-    SerialTransactionManager shared(&bus);
-    shared.Timing(2, 20);
-    std::vector<std::string> warnings;
-    shared.Logger([&](bool warn, const std::string &line)
-    {
-        if (warn)
-        {
-            warnings.push_back(line);
-        }
-    });
-    const uint8_t ids[] = {1, 2}, brake[] = {1, 1};
-    uint8_t payload[DS485_FRAME_MAX];
-    const int size = BuildMultiWritePayload(ids, 2, brake, 1, payload);
-    auto group = shared.Exchange(DS485_ID_BROADCAST, DS485_CMD_MULTI_WRITE, DS485_REG_SWITCH, payload, size, 0, false);
-    assert(group.ok && group.sent && bus.writes == 1);
-    bus.on_send = [](Wire &w) { w.Add(0, Reply(1)); };
-    r = shared.Exchange(1, 2, 0x46, nullptr, 0, 4, true);
-    assert(r.ok && r.sent_ms >= group.sent_ms + 5 + 2);
-    assert(warnings.empty());
-    bus.on_send = [](Wire &w) { w.Add(4, {0xf9, 0xf5, 2, 2, 0, 0xfb}); };
-    group = shared.Exchange(DS485_ID_BROADCAST, DS485_CMD_MULTI_WRITE, DS485_REG_SWITCH, payload, size, 0, false);
-    bus.on_send = [](Wire &w) { w.Add(0, Reply(1)); };
-    r = shared.Exchange(1, 2, 0x46, nullptr, 0, 4, true);
-    assert(r.ok && r.sent_ms >= group.sent_ms + 4 + 2 + 2);
-    assert(warnings.size() == 1 && warnings[0].find("UNSOLICITED_RX") == 0);
-
-    // 多台总线：ID 1 超时后，停止流程发给 ID 2 的读仍等隔离；ID 1 自己和广播帧可抢占。
-    shared.SharedBus(true);
-    bus.on_send = [](Wire &) {};
-    assert(!shared.Exchange(1, 2, 0x46, nullptr, 0, 4, true).ok);
-    double failed = bus.now;
-    TransactionContext stop;
-    stop.stop = true;
-    stop.deadline_ms = bus.now + 500;
-    shared.Context(stop);
-    bus.on_send = [](Wire &w) { w.Add(0, Reply(2)); };
-    r = shared.Exchange(2, 2, 0x46, nullptr, 0, 4, true);
-    assert(r.ok && r.sent_ms >= failed + 20);
-    shared.Context({});
-    bus.on_send = [](Wire &) {};
-    assert(!shared.Exchange(1, 2, 0x46, nullptr, 0, 4, true).ok);
-    failed = bus.now;
-    stop.deadline_ms = bus.now + 500;
-    shared.Context(stop);
-    bus.on_send = [](Wire &w) { w.Add(0, Reply(1)); };
-    r = shared.Exchange(1, 2, 0x46, nullptr, 0, 4, true);
-    assert(r.ok && r.sent_ms <= failed + 2);
-    shared.Context({});
-    bus.on_send = [](Wire &) {};
-    assert(!shared.Exchange(1, 2, 0x46, nullptr, 0, 4, true).ok);
-    failed = bus.now;
-    stop.deadline_ms = bus.now + 500;
-    shared.Context(stop);
-    group = shared.Exchange(DS485_ID_BROADCAST, DS485_CMD_MULTI_WRITE, DS485_REG_SWITCH, payload, size, 0, false);
-    assert(group.ok && group.sent_ms <= failed + 2);
-    // 单台总线沿用原规则：停止流程可抢占任何隔离。
-    shared.SharedBus(false);
-    shared.Context({});
-    assert(!shared.Exchange(1, 2, 0x46, nullptr, 0, 4, true).ok);
-    failed = bus.now;
-    stop.deadline_ms = bus.now + 500;
-    shared.Context(stop);
-    bus.on_send = [](Wire &w) { w.Add(0, Reply(2)); };
-    r = shared.Exchange(2, 2, 0x46, nullptr, 0, 4, true);
-    assert(r.ok && r.sent_ms <= failed + 2);
 }

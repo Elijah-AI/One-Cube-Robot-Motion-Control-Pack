@@ -1514,46 +1514,43 @@
       effort="18"
       velocity="3.1416" />
   </joint>
-  <link
-    name="gripper_base_r_link">
-    <inertial>
-      <origin
-        xyz="0 -0.000124 0.068615"
-        rpy="0 0 0" />
-      <mass
-        value="1.5" />
-      <inertia
-        ixx="0.003167"
-        ixy="1.4E-05"
-        ixz="0"
-        iyy="0.002868"
-        iyz="-1E-05"
-        izz="0.001198" />
-    </inertial>
-    <visual>
-      <origin
-        xyz="0 0 0"
-        rpy="0 0 0" />
-      <geometry>
-        <mesh
-          filename="package://onecube_robot_description/meshes/gripper_base_r_link.STL" />
-      </geometry>
-      <material
-        name="">
-        <color
-          rgba="0.79216 0.81961 0.93333 1" />
-      </material>
-    </visual>
-    <collision>
-      <origin
-        xyz="0 0 0"
-        rpy="0 0 0" />
-      <geometry>
-        <mesh
-          filename="package://onecube_robot_description/meshes/collision/gripper_base_r_link.dae" />
-      </geometry>
-    </collision>
-  </link>
+  <link name="gripper_base_r_link">
+  <inertial>
+    <origin xyz="0.00184353925094746 0.00976354652597161 0.23675720133264" rpy="0 0 0" />
+    <mass value="0.80742" />
+    <inertia ixx="0.0122473357465613" ixy="-2.66702496163295e-05" ixz="0.000134189202699625" iyy="0.0115609561272009" iyz="-0.000978258702974224" izz="0.000860403562181484" />
+  </inertial>
+  <visual>
+    <origin xyz="0 5.42101086242752e-20 0" rpy="3.93411421876294e-23 0 0" />
+    <geometry>
+      <mesh filename="package://onecube_robot_description/meshes/material_tool_20261116/gripper_base_r_link.STL" />
+    </geometry>
+    <material name="">
+      <color rgba="0.79216 0.81961 0.93333 1" />
+    </material>
+  </visual>
+  <visual>
+    <origin xyz="-0.0015 0.037668 0.376" rpy="3.93411421876294e-23 0 0" />
+    <geometry>
+      <mesh filename="package://onecube_robot_description/meshes/material_tool_20261116/Long_gripper_r_Link.STL" />
+    </geometry>
+    <material name="">
+      <color rgba="0.89804 0.91765 0.92941 1" />
+    </material>
+  </visual>
+  <collision>
+    <origin xyz="0 5.42101086242752e-20 0" rpy="3.93411421876294e-23 0 0" />
+    <geometry>
+      <mesh filename="package://onecube_robot_description/meshes/material_tool_20261116/gripper_base_r_link.dae" />
+    </geometry>
+  </collision>
+  <collision>
+    <origin xyz="0 5.42101086242752e-20 0" rpy="3.93411421876294e-23 0 0" />
+    <geometry>
+      <mesh filename="package://onecube_robot_description/meshes/material_tool_20261116/Long_gripper_r_swept.dae" />
+    </geometry>
+  </collision>
+</link>
   <joint
     name="gripper_base_r_joint"
     type="fixed">
@@ -1572,46 +1569,7 @@
       effort="0"
       velocity="0" />
   </joint>
-  <link
-    name="gripper_r_link1">
-    <inertial>
-      <origin
-        xyz="-0.002593 0.008537 -0.011634"
-        rpy="0 0 0" />
-      <mass
-        value="0.05" />
-      <inertia
-        ixx="4E-05"
-        ixy="-5E-06"
-        ixz="-1E-06"
-        iyy="3.3E-05"
-        iyz="1E-06"
-        izz="6.8E-05" />
-    </inertial>
-    <visual>
-      <origin
-        xyz="0 0 0"
-        rpy="0 0 0" />
-      <geometry>
-        <mesh
-          filename="package://onecube_robot_description/meshes/gripper_r_link1.STL" />
-      </geometry>
-      <material
-        name="">
-        <color
-          rgba="1 1 1 1" />
-      </material>
-    </visual>
-    <collision>
-      <origin
-        xyz="0 0 0"
-        rpy="0 0 0" />
-      <geometry>
-        <mesh
-          filename="package://onecube_robot_description/meshes/collision/gripper_r_link1.dae" />
-      </geometry>
-    </collision>
-  </link>
+  <link name="gripper_r_link1" />
   <joint
     name="gripper_r_joint1"
     type="prismatic">
@@ -1630,46 +1588,7 @@
       effort="0"
       velocity="0" />
   </joint>
-  <link
-    name="gripper_r_link2">
-    <inertial>
-      <origin
-        xyz="-0.002593 0.008537 -0.011634"
-        rpy="0 0 0" />
-      <mass
-        value="0.05" />
-      <inertia
-        ixx="4E-05"
-        ixy="-5E-06"
-        ixz="-1E-06"
-        iyy="3.3E-05"
-        iyz="1E-06"
-        izz="6.8E-05" />
-    </inertial>
-    <visual>
-      <origin
-        xyz="0 0 0"
-        rpy="0 0 0" />
-      <geometry>
-        <mesh
-          filename="package://onecube_robot_description/meshes/gripper_r_link2.STL" />
-      </geometry>
-      <material
-        name="">
-        <color
-          rgba="1 1 1 1" />
-      </material>
-    </visual>
-    <collision>
-      <origin
-        xyz="0 0 0"
-        rpy="0 0 0" />
-      <geometry>
-        <mesh
-          filename="package://onecube_robot_description/meshes/collision/gripper_r_link2.dae" />
-      </geometry>
-    </collision>
-  </link>
+  <link name="gripper_r_link2" />
   <joint
     name="gripper_r_joint2"
     type="prismatic">
@@ -2150,46 +2069,43 @@
       effort="18"
       velocity="3.1416" />
   </joint>
-  <link
-    name="gripper_base_l_link">
-    <inertial>
-      <origin
-        xyz="0 0.000124 0.068615"
-        rpy="0 0 0" />
-      <mass
-        value="1.5" />
-      <inertia
-        ixx="0.003167"
-        ixy="1.4E-05"
-        ixz="0"
-        iyy="0.002868"
-        iyz="1E-05"
-        izz="0.001198" />
-    </inertial>
-    <visual>
-      <origin
-        xyz="0 0 0"
-        rpy="0 0 0" />
-      <geometry>
-        <mesh
-          filename="package://onecube_robot_description/meshes/gripper_base_l_link.STL" />
-      </geometry>
-      <material
-        name="">
-        <color
-          rgba="0.79216 0.81961 0.93333 1" />
-      </material>
-    </visual>
-    <collision>
-      <origin
-        xyz="0 0 0"
-        rpy="0 0 0" />
-      <geometry>
-        <mesh
-          filename="package://onecube_robot_description/meshes/collision/gripper_base_l_link.dae" />
-      </geometry>
-    </collision>
-  </link>
+  <link name="gripper_base_l_link">
+  <inertial>
+    <origin xyz="0.00184353925094748 -0.0097618077322577 0.236686208427673" rpy="0 0 0" />
+    <mass value="0.80742" />
+    <inertia ixx="0.0122376641338547" ixy="2.66712353228487e-05" ixz="0.000134175164698429" iyy="0.0115512988771028" iyz="0.000977486365338877" izz="0.000860389199572877" />
+  </inertial>
+  <visual>
+    <origin xyz="0 5.42101086242752e-20 0" rpy="3.14158530717959 2.22044604925031e-16 -3.29124614482351e-22" />
+    <geometry>
+      <mesh filename="package://onecube_robot_description/meshes/material_tool_20261116/gripper_base_l_link.STL" />
+    </geometry>
+    <material name="">
+      <color rgba="0.79216 0.81961 0.93333 1" />
+    </material>
+  </visual>
+  <visual>
+    <origin xyz="-0.00149999999999998 -0.0376660458538686 0.266000276717402" rpy="3.14158530717959 2.22044604925031e-16 -3.29124614482351e-22" />
+    <geometry>
+      <mesh filename="package://onecube_robot_description/meshes/material_tool_20261116/Long_gripper_l_Link.STL" />
+    </geometry>
+    <material name="">
+      <color rgba="0.89804 0.91765 0.92941 1" />
+    </material>
+  </visual>
+  <collision>
+    <origin xyz="0 5.42101086242752e-20 0" rpy="3.14158530717959 2.22044604925031e-16 -3.29124614482351e-22" />
+    <geometry>
+      <mesh filename="package://onecube_robot_description/meshes/material_tool_20261116/gripper_base_l_link.dae" />
+    </geometry>
+  </collision>
+  <collision>
+    <origin xyz="0 5.42101086242752e-20 0" rpy="3.14158530717959 2.22044604925031e-16 -3.29124614482351e-22" />
+    <geometry>
+      <mesh filename="package://onecube_robot_description/meshes/material_tool_20261116/Long_gripper_l_swept.dae" />
+    </geometry>
+  </collision>
+</link>
   <joint
     name="gripper_base_l_joint"
     type="fixed">
@@ -2208,46 +2124,7 @@
       effort="0"
       velocity="0" />
   </joint>
-  <link
-    name="gripper_l_link1">
-    <inertial>
-      <origin
-        xyz="0.002593 -0.008537 -0.011634"
-        rpy="0 0 0" />
-      <mass
-        value="0.05" />
-      <inertia
-        ixx="4E-05"
-        ixy="-5E-06"
-        ixz="1E-06"
-        iyy="3.3E-05"
-        iyz="-1E-06"
-        izz="6.8E-05" />
-    </inertial>
-    <visual>
-      <origin
-        xyz="0 0 0"
-        rpy="0 0 0" />
-      <geometry>
-        <mesh
-          filename="package://onecube_robot_description/meshes/gripper_l_link1.STL" />
-      </geometry>
-      <material
-        name="">
-        <color
-          rgba="1 1 1 1" />
-      </material>
-    </visual>
-    <collision>
-      <origin
-        xyz="0 0 0"
-        rpy="0 0 0" />
-      <geometry>
-        <mesh
-          filename="package://onecube_robot_description/meshes/collision/gripper_l_link1.dae" />
-      </geometry>
-    </collision>
-  </link>
+  <link name="gripper_l_link1" />
   <joint
     name="gripper_l_joint1"
     type="prismatic">
@@ -2266,46 +2143,7 @@
       effort="0"
       velocity="0" />
   </joint>
-  <link
-    name="gripper_l_link2">
-    <inertial>
-      <origin
-        xyz="0.002593 -0.008537 -0.011634"
-        rpy="0 0 0" />
-      <mass
-        value="0.05" />
-      <inertia
-        ixx="4E-05"
-        ixy="-5E-06"
-        ixz="1E-06"
-        iyy="3.3E-05"
-        iyz="-1E-06"
-        izz="6.8E-05" />
-    </inertial>
-    <visual>
-      <origin
-        xyz="0 0 0"
-        rpy="0 0 0" />
-      <geometry>
-        <mesh
-          filename="package://onecube_robot_description/meshes/gripper_l_link2.STL" />
-      </geometry>
-      <material
-        name="">
-        <color
-          rgba="1 1 1 1" />
-      </material>
-    </visual>
-    <collision>
-      <origin
-        xyz="0 0 0"
-        rpy="0 0 0" />
-      <geometry>
-        <mesh
-          filename="package://onecube_robot_description/meshes/collision/gripper_l_link2.dae" />
-      </geometry>
-    </collision>
-  </link>
+  <link name="gripper_l_link2" />
   <joint
     name="gripper_l_joint2"
     type="prismatic">
@@ -2359,4 +2197,5 @@
       link="head_camera_optical" />
   </joint>
 
+  <!-- Robot18 material tool 2026-11-16: CAD visuals at jaw zero; collision envelopes cover full 0..1.57 rad jaw travel. Existing end frames and locked-joint indices retained. -->
 </robot>

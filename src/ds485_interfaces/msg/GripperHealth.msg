@@ -1,6 +1,4 @@
 uint8 side
-# 本条对应的舵机 ID。恒定 PWM 模式下一侧多台时每台各发一条，事务统计为整条总线共用
-uint8 servo_id
 bool has_command_id
 uint32 command_id
 string phase

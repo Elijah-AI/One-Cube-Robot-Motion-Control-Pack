@@ -120,10 +120,17 @@ bool IkRecoveryClient::solve(Json::Value request,const std::function<bool(const 
     // Reconfiguration/restart explicitly restores it; normal IK remains usable.
     if(p.fd<0)throw std::runtime_error("broker unavailable");
     request["id"]=Json::UInt64(++p.serial);request["op"]="solve";
-    request["seed_timeout_s"]=p.options.seed_timeout_s;
-    request["request_timeout_s"]=std::chrono::duration<double>(deadline-IkClock::now()).count();
+    const double remaining=std::chrono::duration<double>(deadline-IkClock::now()).count();
+    if (remaining<=0 || (stop && stop())) return false;
+    request["request_timeout_s"]=remaining;
+    // A route includes retiming and collision checks of the complete command
+    // stream. IK-only jobs retain the configured single-seed timeout.
+    request["seed_timeout_s"]=request["kind"]=="self_collision" ?
+        std::min(remaining,2.0) : p.options.seed_timeout_s;
     if(!sendMessage(p.fd,request,deadline,stop))throw std::runtime_error("request send failed");
-    auto read_deadline=deadline;
+    // A planning deadline cancels this job. Give the broker time to drain its
+    // workers and acknowledge it before declaring the shared connection broken.
+    auto read_deadline=deadline+std::chrono::milliseconds(800);
     while(true) {
       // Receiving a frame is not interrupted halfway: read at most a small
       // bounded frame; stop is polled by the outer loop and broker every 5 ms.

@@ -1,4 +1,5 @@
 #include "motion_control_pkg/execution/latest_progress.hpp"
+#include "motion_control_pkg/execution/enable_stationary_velocity.hpp"
 #include "motion_control_pkg/execution/joint_completion.hpp"
 #include "miracle_lower_body_module.hpp"
 #include "motion_control_pkg/execution/action_terminal_guard.hpp"
@@ -12,7 +13,7 @@
 
 namespace miracle {
 namespace {
-constexpr double kStationaryVelocity = 0.02;  // rad/s
+constexpr double kStationaryVelocity = motion_control_pkg::execution::kBodyStationaryVelocity;  // rad/s
 constexpr double kFeedbackAge = 0.1;          // s
 using Clock = std::chrono::steady_clock;
 using motion_control_pkg::motion::LegJoints;

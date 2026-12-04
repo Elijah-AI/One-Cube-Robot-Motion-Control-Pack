@@ -111,7 +111,7 @@ struct LegBodyMotionPlanner::Impl {
         q[2] += std::remainder(wanted - pitch(geometry.pose(q)), 2 * kPi) / slope;
       if (!withinLimits(q)) continue;
       const Eigen::Vector3d z = geometry.pose(q).linear().col(2);
-      require((z - Eigen::Vector3d(std::sin(wanted), 0, std::cos(wanted))).norm() <= kOrientationTolerance,
+      require((z - bodyTiltDirection(wanted)).norm() <= kOrientationTolerance,
           "J3 alone cannot produce the requested inclination in this URDF");
       if (std::abs(q[2] - start[2]) < best_distance) {
         best = q;

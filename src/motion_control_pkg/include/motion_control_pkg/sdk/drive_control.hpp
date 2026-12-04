@@ -1,4 +1,5 @@
 #pragma once
+#include "motion_control_pkg/execution/enable_stationary_velocity.hpp"
 
 #include <chrono>
 #include <cmath>
@@ -22,6 +23,7 @@ struct DriveAxis {
   DriveClock::time_point acquired{};
   bool disabled{}, fault{}, reset_allowed{};
   bool wraps_at_million{false};
+  bool is_body_axis{false};
 };
 
 // Confirmation requires multiple DEVICE frames, not multiple application reads.
@@ -39,7 +41,7 @@ public:
       if (!a.sequence || a.acquired < after_ || a.acquired > now ||
           now-a.acquired > std::chrono::milliseconds(100) ||
           !std::isfinite(a.position) || !std::isfinite(a.velocity) ||
-          std::abs(a.velocity) > max_velocity_ ||
+          std::abs(a.velocity) > (a.is_body_axis ? execution::kBodyStationaryVelocity : max_velocity_) ||
           !(preflight ? a.reset_allowed : a.disabled) ||
           (clearing && !preflight && a.fault)) {
         reset(); return false;

@@ -545,12 +545,10 @@ static void Test_Gripper_Fault_Error_Stop()
 void TestBusWorker();
 void TestTrajectory();
 void TestTransactions();
-void TestServoGroup();
 
 int main()
 {
     TestTransactions();
-    TestServoGroup();
     TestTrajectory();
     TestBusWorker();
     Test_Build_Frame();

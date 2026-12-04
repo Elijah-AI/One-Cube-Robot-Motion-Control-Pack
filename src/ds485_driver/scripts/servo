@@ -2,58 +2,39 @@
 # 舵机直接控制（调试）：调用 ds485_node 的 ds485/servo/* 服务。需先启动 ds485_node。
 #
 # 用法：
-#   ros2 run ds485_driver servo <侧>[:<舵机ID>] <命令> [参数...]
-#     侧：left | right。一侧多台时用 left:2 指定舵机；省略 ID 时
-#         info/read/write 作用于本侧第一台，pwm/speedlimit 作用于本侧全部
+#   ros2 run ds485_driver servo <侧> <命令> [参数...]
+#     侧：left | right
 #   命令：
 #     info                      读取全部常用信息（限位、模式、开关、PWM/速度上限、温度、电压）
 #     read  <地址> [长度]        读寄存器，例如 read 0x46 4
 #     write <地址> <字节...>     写寄存器（需 allow_raw_write: true），例如 write 0x5B 0xE8 0x03
 #     move  <角度> [速度] [nowait]  按标定轨迹转到绝对角度（度），速度 °/s，0 使用本侧允许速度
-#     hold | brake | release    扭矩开关：锁舵 / 刹车 / 释放（作用于整侧；释放后夹持物可能掉落）
-#     torque <有符号PWM> [毫秒]  电机恒定输出，整侧同时启动，0 制动，省略时长则持续输出
+#     hold | brake | release    扭矩开关：锁舵 / 刹车 / 释放（释放后夹持物可能掉落）
+#     torque <有符号PWM> [毫秒]  电机恒定输出，0 制动，省略时长则持续输出
 #     pwm   <0~1000>            运行时 PWM 上限（协议中的“扭矩”）
 #     speedlimit <°/s>          运行时速度上限 0x5D（未实机验证）
-#     state                     查看一次 ds485/state 话题（每台一条）
+#     state                     查看一次 ds485/state 话题
 # 例：
 #   ros2 run ds485_driver servo left info
-#   ros2 run ds485_driver servo left:2 info
-#   ros2 run ds485_driver servo left torque 300 500
+#   ros2 run ds485_driver servo left move 10 30
 #   ros2 run ds485_driver servo left read 0x59 10 0x46 0x47 0x48 0x49   # 地址列表读
 set -e
 shopt -s inherit_errexit   # $(...) 中的错误也终止脚本
 
 usage() {
-    sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'
     exit 1
 }
 
 [ $# -ge 2 ] || usage
-SIDE_SPEC=$1
+SIDE_NAME=$1
 CMD=$2
 shift 2
 
-SIDE_NAME=${SIDE_SPEC%%:*}
-SERVO_ID=-1
-if [[ "$SIDE_SPEC" == *:* ]]; then
-    SERVO_ID=${SIDE_SPEC#*:}
-    if ! [[ "$SERVO_ID" =~ ^(0|[1-9][0-9]{0,2})$ ]] || [ "$SERVO_ID" -gt 250 ]; then
-        echo "舵机 ID 必须为 0~250：$SIDE_SPEC" >&2
-        exit 1
-    fi
-fi
 case "$SIDE_NAME" in
     left)  SIDE=0 ;;
     right) SIDE=1 ;;
     *) echo "侧必须是 left 或 right" >&2; usage ;;
-esac
-case "$CMD" in
-    move|hold|brake|release|torque)
-        if [ "$SERVO_ID" -ge 0 ]; then
-            echo "$CMD 作用于整侧，不接受舵机 ID：请写 $SIDE_NAME" >&2
-            exit 1
-        fi
-        ;;
 esac
 
 # 把 0x46 / 70 之类的数字转成十进制，并检查 0~255
@@ -82,8 +63,7 @@ to_list() {
 SRV=/ds485/servo
 case "$CMD" in
     info)
-        exec ros2 service call $SRV/get_info ds485_interfaces/srv/ServoGetInfo \
-            "{side: $SIDE, servo_id: $SERVO_ID}"
+        exec ros2 service call $SRV/get_info ds485_interfaces/srv/ServoGetInfo "{side: $SIDE}"
         ;;
     read)
         [ $# -ge 1 ] || usage
@@ -92,7 +72,7 @@ case "$CMD" in
         shift; [ $# -ge 1 ] && shift
         REQ=$(to_list "$@")
         exec ros2 service call $SRV/read_register ds485_interfaces/srv/ServoReadRegister \
-            "{side: $SIDE, address: $ADDR, length: $LEN, request: $REQ, servo_id: $SERVO_ID}"
+            "{side: $SIDE, address: $ADDR, length: $LEN, request: $REQ}"
         ;;
     write)
         [ $# -ge 2 ] || usage
@@ -100,7 +80,7 @@ case "$CMD" in
         shift
         DATA=$(to_list "$@")
         exec ros2 service call $SRV/write_register ds485_interfaces/srv/ServoWriteRegister \
-            "{side: $SIDE, address: $ADDR, data: $DATA, servo_id: $SERVO_ID}"
+            "{side: $SIDE, address: $ADDR, data: $DATA}"
         ;;
     move)
         [ $# -ge 1 ] || usage
@@ -126,12 +106,12 @@ case "$CMD" in
     pwm)
         [ $# -ge 1 ] || usage
         exec ros2 service call $SRV/set_limits ds485_interfaces/srv/ServoSetLimits \
-            "{side: $SIDE, pwm_limit: $1, speed_limit: -1, current_limit: -1, servo_id: $SERVO_ID}"
+            "{side: $SIDE, pwm_limit: $1, speed_limit: -1, current_limit: -1}"
         ;;
     speedlimit)
         [ $# -ge 1 ] || usage
         exec ros2 service call $SRV/set_limits ds485_interfaces/srv/ServoSetLimits \
-            "{side: $SIDE, pwm_limit: -1, speed_limit: $1, current_limit: -1, servo_id: $SERVO_ID}"
+            "{side: $SIDE, pwm_limit: -1, speed_limit: $1, current_limit: -1}"
         ;;
     state)
         exec ros2 topic echo --once /ds485/state
